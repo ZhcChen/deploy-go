@@ -746,7 +746,7 @@ impl TaskHandler {
             {
                 return;
             }
-            match self.executor.poll_completion(&journal.task_id) {
+            match poll_completion_locked(&self.executor, &self.event_lock, &journal.task_id).await {
                 Ok(Some(mut current)) => {
                     let _ =
                         drain_outputs(&self.executor, &self.event_lock, &outbound, &mut current)
@@ -4537,8 +4537,10 @@ impl MessageHandler for TaskHandler {
                     tokio::spawn(async move {
                         while let Some(receipt) = receiver.recv().await {
                             let _guard = lock.lock().await;
-                            if let Ok(journal) = executor.load(&receipt.task_id)
-                                && executor.store_journal(&journal).is_ok()
+                            // 确认会删除 outbox，须先把 outbox 中的 checkpoint 落盘；但只在确有修正时写，
+                            // 无条件整份写回会把并发写入的终态覆盖成旧的 running，导致已成功的任务
+                            // 被上报为无退出码的失败（qfy-malls 2026-12-08 现场）。
+                            if let Ok(journal) = executor.load_persisting_checkpoint(&receipt.task_id)
                                 && let Err(error) = crate::log_delivery::acknowledge(&executor.task_dir(&receipt.task_id), &journal, &receipt)
                             {
                                 tracing::warn!(task_id = %receipt.task_id, %error, "任务日志回执未接受");
@@ -4779,6 +4781,17 @@ impl MessageHandler for TaskHandler {
     }
 }
 
+/// 在事件锁内应用 completion：journal 的其他读改写（drain、deliver、send_result）都持同一把锁，
+/// 不加锁时它们可能用旧的 running 快照覆盖刚写入的终态。
+async fn poll_completion_locked(
+    executor: &Executor,
+    event_lock: &Mutex<()>,
+    task_id: &str,
+) -> Result<Option<TaskJournal>, ExecuteError> {
+    let _guard = event_lock.lock().await;
+    executor.poll_completion(task_id)
+}
+
 async fn monitor(
     executor: Arc<Executor>,
     event_lock: Arc<Mutex<()>>,
@@ -4798,7 +4811,7 @@ async fn monitor(
         {
             return;
         }
-        match executor.poll_completion(&journal.task_id) {
+        match poll_completion_locked(&executor, &event_lock, &journal.task_id).await {
             Ok(Some(mut current)) => {
                 if drain_outputs(&executor, &event_lock, &outbound, &mut current)
                     .await
@@ -6135,6 +6148,105 @@ mod transfer_output_tests {
                 .last_sequence,
             1
         );
+    }
+
+    // 回执处理若无条件整份写回 journal，会与 completion 写入竞争，把已成功任务覆盖回 running，
+    // 随后被上报成无退出码的失败（qfy-malls 2026-12-08）。磁盘 journal 已含 checkpoint 时不得写。
+    #[tokio::test]
+    async fn receipt_never_rewrites_task_journal() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Executor::new(directory.path().join("tasks")).unwrap();
+        executor.enable_reliable_logs(true);
+        let mut journal = executor
+            .create_task(
+                "task_receipt_readonly",
+                "idem_receipt_readonly_0123456789",
+                "sha256:receipt_readonly_0123456789",
+            )
+            .await
+            .unwrap();
+        journal.last_sequence = 1;
+        executor.store_journal(&journal).unwrap();
+        let message = Message::TaskOutput(TaskOutput {
+            task_id: journal.task_id.clone(),
+            sequence: 1,
+            stream: OutputStream::Stdout,
+            text: "line".into(),
+        });
+        let task_dir = executor.task_dir(&journal.task_id);
+        crate::log_delivery::persist(&task_dir, &message, &journal).unwrap();
+        let journal_path = task_dir.join("journal.json");
+        let before = fs::metadata(&journal_path).unwrap().ino();
+        let receipt = deploy_go_agent_protocol::TaskEventReceipt {
+            task_id: journal.task_id.clone(),
+            payload_digest: journal.payload_digest.clone(),
+            sequence: 1,
+            message_digest: crate::log_delivery::message_digest(&message).unwrap(),
+        };
+        let handler = TaskHandler::new(executor);
+        let (sender, _receiver) = mpsc::channel(1);
+        let envelope = Envelope {
+            protocol_version: 18,
+            message_id: "receipt_readonly".into(),
+            sent_at: Utc::now().to_rfc3339(),
+            message: Message::TaskEventReceipt(receipt),
+        };
+        handler.handle(envelope, sender).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !crate::log_delivery::pending_messages(&task_dir)
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&journal_path).unwrap().ino(),
+            before,
+            "journal 已含 checkpoint 时，回执确认不应重写 journal.json"
+        );
+    }
+
+    // completion 写入必须与 drain/deliver 的重载-写回互斥，否则旧快照会覆盖终态。
+    #[tokio::test]
+    async fn completion_is_applied_under_event_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let executor = Executor::new(directory.path().join("tasks")).unwrap();
+        let journal = executor
+            .create_task(
+                "task_completion_locked",
+                "idem_completion_locked_0123456789",
+                "sha256:completion_locked_0123456789",
+            )
+            .await
+            .unwrap();
+        fs::write(
+            executor.task_dir(&journal.task_id).join("completion.json"),
+            br#"{"exit_code":0,"error_code":null}"#,
+        )
+        .unwrap();
+        let executor = Arc::new(executor);
+        let event_lock = Arc::new(Mutex::new(()));
+        let guard = event_lock.lock().await;
+        let poll = tokio::spawn({
+            let executor = executor.clone();
+            let event_lock = event_lock.clone();
+            let task_id = journal.task_id.clone();
+            async move { poll_completion_locked(&executor, &event_lock, &task_id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!poll.is_finished(), "持有事件锁时不得应用 completion");
+        assert_eq!(
+            executor.load(&journal.task_id).unwrap().state,
+            JournalState::Accepted
+        );
+        drop(guard);
+        let applied = poll.await.unwrap().unwrap().unwrap();
+        assert_eq!(applied.state, JournalState::Succeeded);
+        assert_eq!(applied.exit_code, Some(0));
     }
 
     #[tokio::test]

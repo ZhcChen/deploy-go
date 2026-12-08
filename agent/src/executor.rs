@@ -700,6 +700,10 @@ impl Executor {
         Ok(self.journal.load(task_id)?)
     }
 
+    pub fn load_persisting_checkpoint(&self, task_id: &str) -> Result<TaskJournal, ExecuteError> {
+        Ok(self.journal.load_persisting_checkpoint(task_id)?)
+    }
+
     pub fn recover(&self, task_id: &str) -> Result<RecoveryState, ExecuteError> {
         let state = self.journal.recover(task_id)?;
         if matches!(

@@ -185,6 +185,20 @@ impl JournalStore {
         Ok(task)
     }
 
+    /// 读取 journal，并仅在 outbox checkpoint 修正了内容时落盘修正结果。
+    /// 常态下磁盘 journal 已含 checkpoint，不发生写入，避免用旧快照覆盖并发写入的终态。
+    pub fn load_persisting_checkpoint(&self, task_id: &str) -> Result<TaskJournal, JournalError> {
+        let recovered = self.load(task_id)?;
+        let bytes =
+            fs::read(self.task_dir(task_id).join("journal.json")).map_err(JournalError::Io)?;
+        let on_disk: TaskJournal =
+            serde_json::from_slice(&bytes).map_err(|_| JournalError::InvalidJournal)?;
+        if on_disk != recovered {
+            self.store(&recovered)?;
+        }
+        Ok(recovered)
+    }
+
     pub fn store(&self, task: &TaskJournal) -> Result<(), JournalError> {
         validate_identity(&task.task_id, &task.idempotency_key, &task.payload_digest)?;
         ensure_directory_mode(&self.root, 0o3710)?;
