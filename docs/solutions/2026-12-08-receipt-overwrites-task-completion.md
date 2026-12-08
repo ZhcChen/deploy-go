@@ -55,3 +55,10 @@ WHERE status='failed' AND json_extract(result_json,'$.exit_code') IS NULL
 - 同一份持久化状态的所有读改写必须走同一把锁，或者只写自己负责的字段；“读出来原样写回”不是无害操作。
 - `result_for` 把非终态映射为 `Failed` 掩盖了“在非终态上发结果”的逻辑错误；看到无退出码、无错误码的失败，先怀疑状态被覆盖，而不是脚本失败。
 - 不要在节点上运行 `deploy-go-agent --version`：这个二进制不认该参数，会按 Agent 启动。查版本看 `journalctl -u deploy-go-agent` 启动日志里的 `version` 字段。
+
+## 上线记录（2026-12-08）
+
+- 修复 `89741321`，五组件升至 0.3.37（`0c189005`）。门禁在本机执行：`make api-check`（999 个测试通过）、`make agent-check`、`make docs-check`、`make api-client-check`、`make deploy-production-check`。远端 `rust-check` 未能作为证据：远端源码 mtime 统一为 1970，cargo 复用了缓存里另一版本的 `agent-protocol` 产物（含本仓库不存在的 `release_parameters` 字段）而编译失败，与本修复无关；清理远端缓存需另行授权。
+- 用户在对话中说“部署正式环境”。部署前核对 qfy-test2 身份 `DESKTOP-H0KSULB`、x86_64，API/Web active，无活动部署、任务或进行中的升级。`make deploy-production` 成功（总 482 秒，远程构建 465 秒），API 18:12:51 启动，`NRestarts=0`，`/healthz` 返回 ok，Web 200。
+- 节点自动升级：测试环境节点01（`DESKTOP-H0KSULB`）18:13:45 起运行 0.3.37，生产节点（`iZbp15rbuh6t405dsbcwpcZ`）随后升级成功；预发布节点（`iZbp1av9q87uija1odtivvZ`）自 2026-12-07 06:56 起离线，升级任务处于 `waiting_for_online`，上线后自动升级。API 启动初期自动升级扫描出现 `database is locked`，随后自行恢复派发。
+- 修复后的真实两阶段部署尚未验证，待 qfy-malls 重发后核对。
