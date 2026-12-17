@@ -322,6 +322,20 @@ pub(crate) async fn refresh(
             request_id.as_str(),
         )
         .await?
+    } else if is_in_flight_duplicate(&credential, &payload.rotation_id, now) {
+        // 同一轮换的重复请求在确认之前就已到达（例如 Agent 放弃了等待中的请求后重发），
+        // 不是凭证泄露后的复用：拒绝但不撤销凭证族。确认之后才到达的请求仍按复用处理。
+        tracing::warn!(
+            request_id = %request_id.as_str(),
+            agent_id = %credential.agent_id,
+            "Agent 凭证刷新在途重复请求晚于轮换确认，已拒绝且不撤销凭证族"
+        );
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "rotation_already_confirmed",
+            "凭证轮换已确认",
+            request_id.as_str(),
+        ));
     } else {
         revoke_family_for_reuse(
             &mut transaction,
@@ -359,6 +373,20 @@ pub(crate) async fn refresh(
         refresh_token: refresh_token.to_string(),
         refresh_expires_at: rotation.refresh_expires_at,
     }))
+}
+
+/// 请求在旧 token 被确认（committed）之前就已开始，且属于同一次轮换，说明是确认前发出的在途重复请求。
+fn is_in_flight_duplicate(
+    credential: &RefreshRow,
+    rotation_id: &str,
+    request_started_at: chrono::DateTime<Utc>,
+) -> bool {
+    credential.rotation_id.as_deref() == Some(rotation_id)
+        && credential
+            .committed_at
+            .as_deref()
+            .and_then(|committed_at| chrono::DateTime::parse_from_rfc3339(committed_at).ok())
+            .is_some_and(|committed_at| request_started_at < committed_at)
 }
 
 async fn create_rotation(

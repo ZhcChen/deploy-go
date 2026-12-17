@@ -146,7 +146,7 @@ impl TokenRefresher for HttpTokenRefresher {
 pub struct CredentialAccessProvider {
     store: Arc<dyn CredentialPersistence>,
     refresher: Arc<dyn TokenRefresher>,
-    state_lock: Mutex<()>,
+    state_lock: Arc<Mutex<()>>,
 }
 
 trait CredentialPersistence: Send + Sync {
@@ -169,7 +169,7 @@ impl CredentialAccessProvider {
         Self {
             store: Arc::new(store),
             refresher,
-            state_lock: Mutex::new(()),
+            state_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -177,70 +177,19 @@ impl CredentialAccessProvider {
 #[async_trait]
 impl AccessProvider for CredentialAccessProvider {
     async fn prepare(&self) -> Result<PreparedAccess, TokenRefreshError> {
-        let _guard = self.state_lock.lock().await;
-        let mut credentials = self.store.load()?;
-        if let Some(access) = cached_pending_access(&credentials)? {
-            return Ok(access);
-        }
-        if let Some(next_refresh_token) = credentials
-            .pending_rotation
-            .as_ref()
-            .and_then(|pending| pending.next_refresh_token.clone())
-        {
-            // 服务端已签发 successor，重试旧 token 会吊销整个 credential family。
-            credentials = AgentCredentials {
-                agent_id: credentials.agent_id,
-                refresh_token: next_refresh_token,
-                pending_rotation: None,
-            };
-            self.store.store(&credentials)?;
-        }
-        if credentials.pending_rotation.is_none() {
-            credentials.pending_rotation = Some(PendingRotation {
-                rotation_id: format!("rotation_{}", Ulid::new()),
-                next_refresh_token: None,
-                access_token: None,
-                access_expires_at: None,
-            });
-            self.store.store(&credentials)?;
-        }
-        let rotation_id = credentials
-            .pending_rotation
-            .as_ref()
-            .ok_or(TokenRefreshError::StateConflict)?
-            .rotation_id
-            .clone();
-        let pair = self
-            .refresher
-            .refresh(&credentials.refresh_token, &rotation_id)
-            .await?;
-        validate_pair(
-            &credentials,
-            credentials
-                .pending_rotation
-                .as_ref()
-                .ok_or(TokenRefreshError::StateConflict)?,
-            &pair,
-        )?;
-        let mut updated = credentials.clone();
-        let pending = updated
-            .pending_rotation
-            .as_mut()
-            .ok_or(TokenRefreshError::StateConflict)?;
-        if let Some(expected) = &pending.next_refresh_token
-            && expected != &pair.refresh_token
-        {
-            return Err(TokenRefreshError::StateConflict);
-        }
-        pending.next_refresh_token = Some(pair.refresh_token.clone());
-        pending.access_token = Some(pair.access_token.clone());
-        pending.access_expires_at = Some(pair.access_expires_at.clone());
-        self.store.store(&updated)?;
-        Ok(PreparedAccess {
-            access_token: pair.access_token,
-            access_expires_at: pair.access_expires_at,
-            rotation_id: Some(rotation_id),
+        // 调用方可能带超时（如运行日志投递）。若在 HTTP 刷新途中取消，锁会提前释放、
+        // 服务端仍在处理旧请求，下一个调用方会用同一 refresh token 再发一次，迟到的一方
+        // 会被判为复用并撤销整个凭证族。因此刷新在独立任务中持锁完成，结果落盘后由
+        // 后续调用方从待确认缓存取用；调用方取消只放弃等待，不中断刷新。
+        let store = Arc::clone(&self.store);
+        let refresher = Arc::clone(&self.refresher);
+        let state_lock = Arc::clone(&self.state_lock);
+        tokio::spawn(async move {
+            let _guard = state_lock.lock_owned().await;
+            prepare_locked(store.as_ref(), refresher.as_ref()).await
         })
+        .await
+        .map_err(|_| TokenRefreshError::StateConflict)?
     }
 
     async fn commit(&self, rotation_id: &str) -> Result<(), TokenRefreshError> {
@@ -262,6 +211,75 @@ impl AccessProvider for CredentialAccessProvider {
         })?;
         Ok(())
     }
+}
+
+/// 必须在持有 `state_lock` 时调用。
+async fn prepare_locked(
+    store: &dyn CredentialPersistence,
+    refresher: &dyn TokenRefresher,
+) -> Result<PreparedAccess, TokenRefreshError> {
+    let mut credentials = store.load()?;
+    if let Some(access) = cached_pending_access(&credentials)? {
+        return Ok(access);
+    }
+    if let Some(next_refresh_token) = credentials
+        .pending_rotation
+        .as_ref()
+        .and_then(|pending| pending.next_refresh_token.clone())
+    {
+        // 服务端已签发 successor，重试旧 token 会吊销整个 credential family。
+        credentials = AgentCredentials {
+            agent_id: credentials.agent_id,
+            refresh_token: next_refresh_token,
+            pending_rotation: None,
+        };
+        store.store(&credentials)?;
+    }
+    if credentials.pending_rotation.is_none() {
+        credentials.pending_rotation = Some(PendingRotation {
+            rotation_id: format!("rotation_{}", Ulid::new()),
+            next_refresh_token: None,
+            access_token: None,
+            access_expires_at: None,
+        });
+        store.store(&credentials)?;
+    }
+    let rotation_id = credentials
+        .pending_rotation
+        .as_ref()
+        .ok_or(TokenRefreshError::StateConflict)?
+        .rotation_id
+        .clone();
+    let pair = refresher
+        .refresh(&credentials.refresh_token, &rotation_id)
+        .await?;
+    validate_pair(
+        &credentials,
+        credentials
+            .pending_rotation
+            .as_ref()
+            .ok_or(TokenRefreshError::StateConflict)?,
+        &pair,
+    )?;
+    let mut updated = credentials.clone();
+    let pending = updated
+        .pending_rotation
+        .as_mut()
+        .ok_or(TokenRefreshError::StateConflict)?;
+    if let Some(expected) = &pending.next_refresh_token
+        && expected != &pair.refresh_token
+    {
+        return Err(TokenRefreshError::StateConflict);
+    }
+    pending.next_refresh_token = Some(pair.refresh_token.clone());
+    pending.access_token = Some(pair.access_token.clone());
+    pending.access_expires_at = Some(pair.access_expires_at.clone());
+    store.store(&updated)?;
+    Ok(PreparedAccess {
+        access_token: pair.access_token,
+        access_expires_at: pair.access_expires_at,
+        rotation_id: Some(rotation_id),
+    })
 }
 
 fn cached_pending_access(
@@ -358,12 +376,102 @@ mod tests {
                 },
             }),
             refresher: Arc::new(NeverCalledRefresher),
-            state_lock: Mutex::new(()),
+            state_lock: Arc::new(Mutex::new(())),
         };
 
         assert!(matches!(
             provider.prepare().await,
             Err(TokenRefreshError::Credential(CredentialError::Io(_)))
         ));
+    }
+    struct MemoryStore {
+        credentials: std::sync::Mutex<AgentCredentials>,
+    }
+
+    impl CredentialPersistence for MemoryStore {
+        fn load(&self) -> Result<AgentCredentials, CredentialError> {
+            Ok(self.credentials.lock().unwrap().clone())
+        }
+
+        fn store(&self, credentials: &AgentCredentials) -> Result<(), CredentialError> {
+            *self.credentials.lock().unwrap() = credentials.clone();
+            Ok(())
+        }
+    }
+
+    /// 模拟服务端等写锁：请求发出后阻塞，直到测试放行。
+    struct GatedRefresher {
+        calls: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl TokenRefresher for GatedRefresher {
+        async fn refresh(
+            &self,
+            refresh_token: &str,
+            rotation_id: &str,
+        ) -> Result<TokenPair, TokenRefreshError> {
+            assert_eq!(refresh_token, "refresh_old_012345678901234567890123456789");
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            let _permit = self.release.acquire().await.unwrap();
+            Ok(TokenPair {
+                agent_id: "agent_01".to_owned(),
+                rotation_id: rotation_id.to_owned(),
+                access_token: "access_new_0123456789012345678901234567890".to_owned(),
+                access_expires_at: (Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+                refresh_token: "refresh_new_012345678901234567890123456789".to_owned(),
+                refresh_expires_at: (Utc::now() + chrono::Duration::days(90)).to_rfc3339(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_does_not_cause_a_second_refresh_with_the_same_token() {
+        let refresher = Arc::new(GatedRefresher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let provider = CredentialAccessProvider {
+            store: Arc::new(MemoryStore {
+                credentials: std::sync::Mutex::new(AgentCredentials {
+                    agent_id: "agent_01".to_owned(),
+                    refresh_token: "refresh_old_012345678901234567890123456789".to_owned(),
+                    pending_rotation: None,
+                }),
+            }),
+            refresher: refresher.clone(),
+            state_lock: Arc::new(Mutex::new(())),
+        };
+
+        // 带超时的调用方（如运行日志投递）在 HTTP 刷新途中放弃等待。
+        let started = refresher.started.notified();
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), provider.prepare()).await;
+        assert!(cancelled.is_err());
+        started.await;
+
+        // 另一个调用方紧接着请求访问凭证，此时第一次刷新仍在途。
+        let second = tokio::spawn({
+            let provider = Arc::new(provider);
+            async move { provider.prepare().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(refresher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        refresher.release.add_permits(1);
+        let access = second.await.unwrap().unwrap();
+        assert_eq!(
+            access.access_token,
+            "access_new_0123456789012345678901234567890"
+        );
+        assert_eq!(
+            refresher.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "被取消的刷新必须继续完成并被复用，不能再用同一 refresh token 发起第二次刷新"
+        );
     }
 }

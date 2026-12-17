@@ -679,3 +679,87 @@ async fn confirmed_refresh_token_reuse_revokes_the_family() {
             .unwrap();
     assert_eq!(reason, "refresh_token_reuse");
 }
+
+#[tokio::test]
+async fn in_flight_duplicate_refresh_after_confirmation_does_not_revoke_the_family() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(directory.path().join("refresh.db"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+    db::migrate(&pool).await.unwrap();
+    let router = app(AppState::new(pool.clone())
+        .with_master_key_ring(MasterKeyRing::from_raw(1, [7_u8; 32], None).unwrap())
+        .with_terminal_signer(deploy_go_terminal_capability::CapabilitySigner::from_seed(
+            common::TERMINAL_SIGNER_SEED,
+        ))
+        .with_release_signer(deploy_go_release_authorization::ReleaseSigner::from_seed(
+            common::RELEASE_SIGNER_SEED,
+        ))
+        .with_agent_installation(common::test_agent_installation()));
+    let (cookie, csrf) = admin_session(router.clone()).await;
+    let created = create_agent(router.clone(), &cookie, &csrf, "inflight-node").await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    let enrolled = enroll_agent(router.clone(), &created).await;
+    let original = enrolled["refresh_token"].as_str().unwrap().to_owned();
+    let first = refresh_agent(router.clone(), &original, "rotation_inflight01").await;
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // 复现 2026-12 线上时序：重复请求在写锁被占用时到达并排队，
+    // 排队期间另一路完成轮换确认（committed），重复请求随后才拿到锁。
+    let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let duplicate = tokio::spawn({
+        let router = router.clone();
+        let original = original.clone();
+        async move { refresh_agent(router, &original, "rotation_inflight01").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let committed_at = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE agent_refresh_credentials SET committed_at=?,revoked_at=? WHERE generation=1",
+    )
+    .bind(&committed_at)
+    .bind(&committed_at)
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    writer.commit().await.unwrap();
+
+    let duplicate = duplicate.await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::UNAUTHORIZED);
+    let duplicate = response_json(duplicate).await;
+    assert_eq!(duplicate["code"], "rotation_already_confirmed");
+    assert!(duplicate.get("refresh_token").is_none());
+    let family: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT revoked_at,revoke_reason FROM agent_credential_families WHERE agent_id=?",
+    )
+    .bind(&agent_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(family, (None, None));
+    let reuse: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE action='agent.refresh_token_reuse'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reuse, 0);
+
+    // 确认之后才发出的同一轮换请求仍按复用处理，撤销整个凭证族。
+    let late = refresh_agent(router, &original, "rotation_inflight01").await;
+    assert_eq!(late.status(), StatusCode::UNAUTHORIZED);
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT revoke_reason FROM agent_credential_families WHERE agent_id=?")
+            .bind(&agent_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("refresh_token_reuse"));
+}

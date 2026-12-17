@@ -42,6 +42,20 @@ Agent 会退避重连。access token 有效期为 30 分钟，并在到期前通
 避免 WAL 读快照升级写事务的竞争窗口；锁等待仍受连接的 busy timeout 约束。
 不要把数据库失败当作凭证失效进行重新绑定，也不要盲目重发业务部署。
 
+### 控制面写锁竞争后节点因 `refresh_token_reuse` 永久离线（0.3.37 及更早）
+
+症状：控制面日志先出现一段 `database is locked` 和 `Agent 心跳写库失败`，随后 `Agent 控制连接异常关闭 reason="heartbeat_write_failed"`；几秒后该 Agent 的 `/api/v1/agent/refresh` 有一次 200，紧接着一个耗时数秒的 401，之后全部 401。`agent_credential_families.revoke_reason='refresh_token_reuse'`，审计有 `agent.refresh_token_reuse`。2026-12-07 预发布环境01、2026-12-15 生产节点01 均为此故障。
+
+根因：Agent 的运行日志投递以 5 秒超时包住凭证刷新，超时会在 HTTP 请求等待写锁时取消它，锁随之释放，但服务端仍在处理该请求；控制连接随即用同一个旧 refresh token 再发一次。后发的请求先拿到写锁并完成轮换确认，迟到的那个请求随后被判为复用，整个凭证族被撤销。
+
+修复（0.3.37 之后的版本）：Agent 在独立任务中持锁完成刷新，调用方取消不再中断刷新；服务端对“确认之前就已开始的同一 `rotation_id` 请求”返回 401 `rotation_already_confirmed`，不撤销凭证族，确认之后才发出的请求仍按复用撤销。
+
+恢复：凭证族已撤销的节点无法自愈，重启 Agent 无效，也收不到自动升级；按下方“撤销与重新绑定”处理（需对该节点的明确授权）。只读核对：
+
+```bash
+sqlite3 -readonly /var/lib/deploy-go/deploy-go.db "select f.revoked_at,f.revoke_reason from agent_credential_families f where f.agent_id='<agent_id>' order by created_at desc limit 1;"
+```
+
 ## 撤销与重新绑定
 
 管理员撤销 Agent 后，主控关闭活动 WebSocket、撤销 enrollment/access/refresh 凭证并把节点置为离线。恢复时：
