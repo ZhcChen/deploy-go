@@ -52,7 +52,7 @@ Agent 会退避重连。access token 有效期为 30 分钟，并在到期前通
 
 修复（0.3.38 起）：Agent 在独立任务中持锁完成刷新，调用方取消不再中断刷新；服务端对“确认之前就已开始的同一 `rotation_id` 请求”返回 401 `rotation_already_confirmed`，不撤销凭证族，确认之后才发出的请求仍按复用撤销。
 
-恢复：凭证族已撤销的节点无法自愈，重启 Agent 无效，也收不到自动升级；按下方“撤销与重新绑定”处理（需对该节点的明确授权）。只读核对：
+恢复：凭证族已撤销的节点无法自愈，重启 Agent 无效，也收不到自动升级；按下方“撤销与重新绑定”处理（需对该节点的明确授权）。注意此时 Agent 的“身份状态”仍显示有效：控制台只在 Agent 已被管理员撤销时才生成带 `DEPLOY_GO_AGENT_REBIND=1` 的安装命令，不带该标记时安装器会因本机已有同一 Agent ID 的凭证而跳过重新登记。所以必须先在节点详情“协同程序”页签点“撤销节点身份”，再点“重新生成安装命令”，并核对命令里带有 rebind 标记。只读核对：
 
 ```bash
 sqlite3 -readonly /var/lib/deploy-go/deploy-go.db "select f.revoked_at,f.revoke_reason from agent_credential_families f where f.agent_id='<agent_id>' order by created_at desc limit 1;"
