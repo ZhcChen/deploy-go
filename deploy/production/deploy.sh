@@ -15,6 +15,8 @@ DEPLOY_LOG_KEEP="${DEPLOY_LOG_KEEP:-20}"
 DEPLOY_LOG_FILE=""
 if [[ "$DEPLOY_LOG_KEEP" =~ ^[0-9]+$ ]] && mkdir -p "$DEPLOY_LOG_DIR" 2>/dev/null && [[ -w "$DEPLOY_LOG_DIR" ]]; then
   DEPLOY_LOG_FILE="$DEPLOY_LOG_DIR/deploy-$(date +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD 2>/dev/null || echo nogit)-$$.log"
+  # 先建好本次的日志文件：tee 在后台进程里才创建它，下面清点时可能还不存在，就会多留一份旧日志。
+  : >> "$DEPLOY_LOG_FILE"
   # stdout 与 stderr 分别 tee，保持原有的流语义（DEPLOY_ERROR 仍走 stderr，供调用方捕获）。
   exec > >(tee -a "$DEPLOY_LOG_FILE") 2> >(tee -a "$DEPLOY_LOG_FILE" >&2)
   # 删除超出保留数量的旧日志（文件名固定为 deploy-*.log，不含空白）。
