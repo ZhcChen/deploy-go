@@ -31,9 +31,15 @@ topic: refresh-token-reuse-offline-nodes
 - 新分支只写日志，不写审计。
 - Agent 对 `expired_pending_rotation` 没有专门处理（既有行为，未实测）。
 
-## 未修复
+## 后续修复（0.3.38 之后，需再部署一次才生效）
 
-第 3 层的保留清理仍会每小时持写锁约一分钟，心跳写库失败仍会断开连接；修复后断开可以重连，但触发源还在。修法方向：查询排除已清理的部署，并按部署分批提交。
+- **保留清理不再长时间持写锁**（第 3 层）：`purge_expired_output` 先在锁外查出“确实还有东西可清”的过期部署，再按部署各开一个短事务，持锁后重新确认可清理条件；过期预览先判断有无再删。常态下整轮只读。新增 migration `0045` 给 `agent_tasks(deployment_id)` 建部分索引，原先按部署查任务是全表扫描。
+  - 证据：在正式库的临时副本上（用后删除），建索引 14 毫秒；新的候选查询 35 毫秒返回 0 行，旧查询 5–9 秒返回 1100 多行并在同一事务里逐个处理。
+  - 回归用例 `retention_with_nothing_left_to_purge_does_not_take_the_write_lock`、`retention_commits_each_deployment_in_its_own_transaction`、`retention_rechecks_a_candidate_after_taking_the_write_lock`、`retention_selects_deployments_by_each_kind_of_purgeable_content`、`agent_tasks_deployment_index_serves_per_deployment_lookups`；还原旧实现后前两条失败，去掉锁内复检或候选条件的任一分支后对应用例失败。
+  - 已知局限：任务结果与事件记录不一致的过期部署（SQL 判据比不出来）每轮仍会短暂取一次写锁后跳过；取锁等待超过忙等时限时本轮中止，下一轮重试。
+  - 未改：`purge_over_capacity_output`（输出超过预算才运行，当前远低于预算）；心跳写库连续失败仍会断开连接。
+- **安装命令自动带 rebind 标记**：Agent 已登记过且没有任何有效凭证族时，重新生成的安装命令直接带 `DEPLOY_GO_AGENT_REBIND=1`，不必先手动撤销。已归档节点保持原行为；凭证族未撤销、只是 refresh token 过期的节点不在此列，仍要先撤销。回归用例 `agent_without_an_active_credential_family_receives_a_rebind_command`。控制台“身份状态”在这种情况下仍显示有效，未改。
+- **未验证**：以上两项尚未部署，线上效果待部署后核对（保留清理后一两分钟内不应再出现成批的锁冲突）。
 
 ## 上线证据（2026-12-18）
 
@@ -42,5 +48,5 @@ topic: refresh-token-reuse-offline-nodes
 - 启动后保留清理持写锁，测试环境节点01 的凭证刷新连续 500，12:39:18 刷新成功并重连，凭证族未被撤销；12:39:53 自动升级到 0.3.38 成功，升级租约与维护锁为 0。
 - 生产节点01（qfy-prod-1，用户授权重新绑定）：只读 `doctor` 全部通过后，13:26:56 在控制台撤销节点身份，13:27:39 重新生成安装命令（带 rebind 标记，安装 0.3.38），在节点执行成功；13:28:00 上线，新凭证族建立，撤销标记清除，三个服务 active，`RUNTIME_PAIRING` 为 0.3.38，原排队的升级任务转为成功。安装命令只经本机 `0600` 临时文件传到节点，用后删除。
 - 预发布环境01（用户决定不再使用）：13:28:28 在控制台归档，审计 `node.archive`；其上的部署目标与历史记录保留。该机器（qfy-ali-test）上的 Agent 进程未停，仍会每分钟刷新凭证并收到 401。
-- 流程缺口：凭证族因复用被撤销时 Agent 本身不是“已撤销”，直接重新生成的安装命令不带 rebind 标记，必须先手动撤销（已写入恢复手册）。
+- 流程缺口：凭证族因复用被撤销时 Agent 本身不是“已撤销”，0.3.38 直接重新生成的安装命令不带 rebind 标记，当时先手动撤销；已在“后续修复”中补上。
 - **未验证**：线上尚未再次出现“心跳断开后刷新竞态”的真实场景，修复效果目前只有测试证据。
