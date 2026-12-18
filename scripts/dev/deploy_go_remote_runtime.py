@@ -12,11 +12,14 @@
 所有容器只接入既有 dev-shared-network，不发布宿主端口、不创建网络或 Docker 卷；源码只读挂载。
 需要特权的 Linux 专项（cgroup、runner 身份隔离）不在本入口：它们由环境变量门控，这里不传这些变量，会自动跳过。
 """
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -200,26 +203,69 @@ class Runtime:
 
     # ---- Rust ----
 
-    def rust_tree(self):
+    @contextlib.contextmanager
+    def rust_cache_lock(self, cache):
+        """同一份编译缓存同一时刻只给一个实例用：构建目录与编译产物成对，交替使用会让修改时间失去意义。"""
+        fd = os.open(cache / 'build.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            waited = False
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not waited:
+                        print('编译缓存正被另一个实例使用，等待其结束……', flush=True)
+                        waited = True
+                    time.sleep(2)
+            yield
+        finally:
+            os.close(fd)
+
+    def rust_tree(self, home):
         """给 Cargo 用的构建目录：内容变化的文件才写入并刷新修改时间，未变化的保持原样。
 
         通用协议为保证快照可复现，把同步过来的所有文件修改时间都设为 1（1970 年）。Cargo 按修改时间判断是否
         重编：改过的文件时间仍是 1970 年，早于上次编译产物，会被当成“没变”而沿用旧产物，测试结果不可信。
-        这里按快照清单的内容摘要逐文件对比，只改写变化的文件，并删除清单里已不存在的文件。"""
-        tree = make_dir(self.root / 'runtime' / 'rust-tree')
-        state_path = self.root / 'runtime' / 'rust-tree.json'
+        这里按快照清单的内容摘要逐文件对比，只改写变化的文件，并删除清单里已不存在的文件。
+
+        构建目录必须与编译缓存（home）放在一起、所有实例共用，调用方持有 rust_cache_lock：修改时间只有相对
+        “这份缓存上次编译的那份源码”才有意义。曾经每个实例各有一份构建目录却共用编译缓存，另一个实例（如按
+        指定提交验证）编译过后，本实例里没改过的文件时间更旧，Cargo 沿用了别的源码编出的产物，报出本仓库
+        不存在的编译错误。"""
+        tree = home / 'tree'
+        state_path = home / 'tree.json'
+        if not state_path.exists() and tree.exists():
+            # 没有状态（首次，或上次改写中途中断）：目录内容不可信，整个重建。
+            shutil.rmtree(tree)
+        make_dir(tree)
         previous = read_json(state_path) if state_path.exists() else {}
         files = read_json(self.source / '.qfy-source.json')['files']
         changed = removed = 0
         for name in [*files, *previous]:
             if name.startswith('/') or '..' in name.split('/') or '\x00' in name:
                 raise ValueError('清单路径越界：' + name)
+        # 先删后写，并顺手删掉删空的目录：同一路径在两份源码里一个是文件、一个是目录时，写入才不会撞上旧的。
+        for name in sorted(set(previous) - set(files)):
+            path = tree / name
+            if path.is_file() and not path.is_symlink():
+                if state_path.exists():
+                    state_path.unlink()
+                path.unlink()
+                removed += 1
+                parent = path.parent
+                while parent != tree and not any(parent.iterdir()):
+                    parent.rmdir()
+                    parent = parent.parent
         for name, info in files.items():
             if previous.get(name) == info['sha256'] and (tree / name).is_file():
                 continue
             data = read_file(self.source / name)[0]
             if digest(data) != info['sha256']:
                 raise ValueError('源码与快照清单不一致：' + name)
+            if state_path.exists():
+                # 开始改写前先作废状态：中途中断后下次整个重建，不会留下“状态说没变、内容其实变了”的文件。
+                state_path.unlink()
             target = tree / name
             make_dir(target.parent)
             staging = target.with_name('.' + target.name + '.deploy-go-tmp')
@@ -229,11 +275,6 @@ class Runtime:
             staging.chmod(0o755 if info['executable'] else 0o644)
             os.replace(staging, target)
             changed += 1
-        for name in set(previous) - set(files):
-            path = tree / name
-            if path.is_file() and not path.is_symlink():
-                path.unlink()
-                removed += 1
         replace = state_path.with_name(state_path.name + '.tmp')
         if replace.exists():
             replace.unlink()
@@ -246,7 +287,11 @@ class Runtime:
     def rust(self, command, args):
         image = self.tool('rust')
         cache = self.cache('rust')
-        tree = self.rust_tree()
+        with self.rust_cache_lock(cache):
+            return self.rust_locked(command, args, image, cache)
+
+    def rust_locked(self, command, args, image, cache):
+        tree = self.rust_tree(cache)
         mounts = ['--mount', 'type=bind,source=' + str(tree) + ',target=/workspace,readonly']
         for name, target in [('registry', '/usr/local/cargo/registry'), ('git', '/usr/local/cargo/git'),
                              ('target', '/cache/target')]:

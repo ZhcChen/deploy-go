@@ -95,6 +95,8 @@ make remote-verify REMOTE_SHA=<完整SHA> REMOTE_COMMAND=rust-check     # 在固
 - Rust 容器 6 CPU、12 GiB；Node 容器 4 CPU、6 GiB；调度权重 512（默认的一半），qfy-test2 CPU 紧张时正式服务与其他容器优先。
 - 工具镜像 `deploy-go-dev-tools-rust:<摘要>`、`deploy-go-dev-tools-node:<摘要>` 由 `deploy/dev-tools/Dockerfile.rust` 与 `deploy/dev-tools/Dockerfile.node` 在 qfy-test2 构建，标签是 Dockerfile 内容摘要，只在 Dockerfile 变化后构建一次。Rust 工具链固定 1.99.0（与 `rust-toolchain.toml` 一致），运行时不联网下载工具链。
 - 缓存在 `/opt/qfy-dev/deploy-go/cache/`：Rust 的注册表、git 与 target 按工具镜像与架构划分（不按 `Cargo.lock`，cargo 自己按指纹增量判断）；npm 依赖按 `admin/package-lock.json` 摘要缓存。首次运行要冷编译全部依赖，之后只编改动的部分。
+- Cargo 实际编译的是与 target 放在一起的构建目录 `cache/rust/<键>/tree`（状态在同目录 `tree.json`），不是实例的 `source`：同步协议把源码修改时间统一设为 1，构建目录只改写内容变化的文件并刷新修改时间，Cargo 才会重编。构建目录与 target 成对，所有实例（各分支目录、`remote-verify` 的一次性实例）共用，Rust 命令运行期间持有 `cache/rust/<键>/build.lock`，同一时刻只有一个实例在编译，后到的会提示等待。状态文件缺失或上次改写中途中断时整个构建目录重建，workspace 内的 crate 全部重编，依赖不受影响。
+- 报出本仓库不存在的编译错误（例如缺少某个从未合入的字段）时，先怀疑编译缓存与源码不一致：2026-12-18 修复之前构建目录是每个实例各一份却共用 target，另一个实例编译过后（实际发生在 2026-12-04 一次按指定提交的验证之后），本实例里没改过的文件修改时间更旧，Cargo 沿用了别的源码编出的产物。改为共用构建目录后的第一次运行会重建它并重编 workspace 内的 crate；实例目录下遗留的 `runtime/rust-tree` 与 `runtime/rust-tree.json` 不再使用。
 - 资源事实登记在 `~/ai-space/server/dev-environments/REGISTRY.md`。清理缓存或旧工具镜像需要另行授权，只删本项目目录与本项目镜像，不 prune。
 
 仍在本机执行的检查：文档、Spec Kit、空白、客户端敏感模式、API client 漂移（依赖 `.git` 或只要几秒），以及需要特权的 Linux 专项（`make agent-executor-cgroup-check`、`make agent-runner-isolation-check`、`make privileged-terminal-check`、`make privileged-release-check`，需要 `--privileged` 等能力，不进远端执行器）。远端会执行 macOS 上被跳过的非特权 `cfg(target_os = "linux")` 用例；特权用例由环境变量门控，远端不传这些变量，会自动跳过。

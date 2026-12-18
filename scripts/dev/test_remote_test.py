@@ -83,13 +83,15 @@ class RustTreeTest(unittest.TestCase):
             instance = runtime.Runtime.__new__(runtime.Runtime)
             instance.root, instance.source, instance.receipt = root, root / 'source', {}
             self.snapshot(root, {'crate/src/lib.rs': b'v1', 'keep.rs': b'same', 'gone.rs': b'x'})
-            tree = instance.rust_tree()
+            home = root / 'cache'
+            home.mkdir()
+            tree = instance.rust_tree(home)
             kept = (tree / 'keep.rs').stat().st_mtime
             self.assertGreater(kept, 1000, '首次写入后修改时间应是当前时间，而不是 1970 年')
             time.sleep(1.1)
             (root / 'source' / 'gone.rs').unlink()
             self.snapshot(root, {'crate/src/lib.rs': b'v2', 'keep.rs': b'same'})
-            instance.rust_tree()
+            instance.rust_tree(home)
             self.assertEqual((tree / 'crate/src/lib.rs').read_bytes(), b'v2')
             self.assertGreater((tree / 'crate/src/lib.rs').stat().st_mtime, kept, '内容变化的文件必须变新，Cargo 才会重编')
             self.assertEqual((tree / 'keep.rs').stat().st_mtime, kept, '内容未变的文件保持原修改时间，避免全量重编')
@@ -106,7 +108,131 @@ class RustTreeTest(unittest.TestCase):
             instance = runtime.Runtime.__new__(runtime.Runtime)
             instance.root, instance.source, instance.receipt = root, root / 'source', {}
             with self.assertRaises(ValueError):
-                instance.rust_tree()
+                instance.rust_tree(root / 'runtime')
+
+    def instance(self, root, files):
+        (root / 'source').mkdir(parents=True)
+        made = runtime.Runtime.__new__(runtime.Runtime)
+        made.root, made.source, made.receipt = root, root / 'source', {}
+        self.snapshot(root, files)
+        return made
+
+    def test_instances_sharing_a_compile_cache_share_one_tree(self):
+        # 12-04 按指定提交验证的实例用自己的构建目录编译过共用缓存；之后 main 实例里没改过的文件时间更旧，
+        # Cargo 沿用了那次的产物，报出 main 上不存在的编译错误。
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            home = base / 'cache'
+            home.mkdir()
+            main = self.instance(base / 'main', {'lib.rs': b'main', 'same.rs': b'same'})
+            tree = main.rust_tree(home)
+            same = (tree / 'same.rs').stat().st_mtime
+            time.sleep(1.1)
+            other = self.instance(base / 'other', {'lib.rs': b'other', 'same.rs': b'same', 'extra.rs': b'x'})
+            self.assertEqual(other.rust_tree(home), tree, '共用编译缓存的实例必须共用同一份构建目录')
+            compiled = (tree / 'lib.rs').stat().st_mtime
+            time.sleep(1.1)
+            main.rust_tree(home)
+            self.assertEqual((tree / 'lib.rs').read_bytes(), b'main')
+            self.assertGreater((tree / 'lib.rs').stat().st_mtime, compiled, '换回原内容也必须比另一个实例的编译时间新')
+            self.assertEqual((tree / 'same.rs').stat().st_mtime, same, '两个实例内容相同的文件不重编')
+            self.assertFalse((tree / 'extra.rs').exists())
+
+    def test_interrupted_update_rebuilds_the_whole_tree(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            home = base / 'cache'
+            home.mkdir()
+            first = self.instance(base / 'a', {'lib.rs': b'v1', 'gone.rs': b'x'})
+            tree = first.rust_tree(home)
+            # 模拟改写中途中断：文件已是新内容，状态已作废。
+            (tree / 'lib.rs').write_bytes(b'v2')
+            (home / 'tree.json').unlink()
+            again = self.instance(base / 'b', {'lib.rs': b'v1'})
+            again.rust_tree(home)
+            self.assertEqual((tree / 'lib.rs').read_bytes(), b'v1')
+            self.assertFalse((tree / 'gone.rs').exists(), '没有状态时不能保留来历不明的文件')
+
+    def test_a_path_may_switch_between_file_and_directory(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            home = base / 'cache'
+            home.mkdir()
+            tree = self.instance(base / 'a', {'mod': b'file', 'pkg/deep/lib.rs': b'x', 'keep.rs': b'k'}).rust_tree(home)
+            self.instance(base / 'b', {'mod/lib.rs': b'dir', 'pkg': b'file', 'keep.rs': b'k'}).rust_tree(home)
+            self.assertEqual((tree / 'mod/lib.rs').read_bytes(), b'dir')
+            self.assertEqual((tree / 'pkg').read_bytes(), b'file')
+            self.assertTrue((home / 'tree.json').exists(), '一次运行就应完成，不能靠失败后的整树重建')
+
+    def test_rust_commands_compile_the_shared_tree_while_holding_the_cache_lock(self):
+        # 接线：rust() 必须用编译缓存目录下的构建目录，并在容器运行期间一直持有缓存锁。
+        import fcntl
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            home = base / 'cache'
+            home.mkdir()
+            made = self.instance(base / 'main', {'lib.rs': b'x'})
+            seen = {}
+
+            def run_container(image, argv, mounts, workdir, cpus, memory, extra=()):
+                seen['mounts'] = mounts
+                fd = os.open(home / 'build.lock', os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen['locked'] = False
+                except BlockingIOError:
+                    seen['locked'] = True
+                finally:
+                    os.close(fd)
+                return 0
+
+            made.tool = lambda kind: 'image'
+            made.cache = lambda kind, extra=None: home
+            made.run_container = run_container
+            self.assertEqual(made.rust('rust-fmt', []), 0)
+            self.assertTrue(seen['locked'], '容器运行期间必须持有编译缓存锁')
+            self.assertIn('type=bind,source=' + str(home / 'tree') + ',target=/workspace,readonly', seen['mounts'])
+            self.assertEqual((home / 'tree' / 'lib.rs').read_bytes(), b'x')
+
+    def test_state_is_invalidated_before_any_file_is_rewritten(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            home = base / 'cache'
+            home.mkdir()
+            self.instance(base / 'a', {'lib.rs': b'v1'}).rust_tree(home)
+            changed = self.instance(base / 'b', {'lib.rs': b'v2'})
+            with mock.patch.object(runtime.os, 'replace', side_effect=OSError('中断')):
+                with self.assertRaises(OSError):
+                    changed.rust_tree(home)
+            self.assertFalse((home / 'tree.json').exists(), '改写失败后不能留下仍声称“未变”的状态')
+
+    def test_compile_cache_lock_excludes_a_second_holder(self):
+        import fcntl
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            made = runtime.Runtime.__new__(runtime.Runtime)
+            with made.rust_cache_lock(home):
+                fd = os.open(home / 'build.lock', os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            fd = os.open(home / 'build.lock', os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
 
 
 class WebMountTest(unittest.TestCase):
