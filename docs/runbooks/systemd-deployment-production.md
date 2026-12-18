@@ -276,6 +276,7 @@ journalctl -u deploy-go-web --since '30 minutes ago' --no-pager
   `/var/lib/deploy-go`。清理 BuildKit cache 后会发生一次 amd64 冷构建；正式环境和当前
   Agent 发布物只支持 Linux `x86_64`，不再执行 arm64 QEMU 构建。需要本机兼容构建时才显式设置
   `DEPLOY_BUILD_MODE=local`。
+- 部署停在 `remote-build` 阶段的 `#1 pulling image moby/buildkit:buildx-stable-1` 不动：本次网络参数与现有 builder 不同（例如上次回退到镜像站、这次代理可用），脚本新建 builder，启动时由 Docker 守护进程拉取 buildkit 镜像；这一步走守护进程自己的 `registry-mirrors`（排第一的是很慢的 `docker.1ms.run`），不走构建代理，可能长时间无进展（2026-12-18 停滞约 19 分钟）。此时控制面尚未改动，可以中止：结束本机 `deploy.sh`，再结束构建机上残留的 `remote-build.sh` 与 `docker buildx inspect --bootstrap` 进程（它们占着 `/var/lib/deploy-go-builder/.build.lock`）。用 `docker buildx ls` 看现有 builder 属于哪种模式，按该模式重跑以复用缓存，例如现有的是镜像站模式时用 `DEPLOY_BUILD_PROXY_URL= make deploy-production`。
 - 部署输出 `DEPLOY_WARNING 默认构建代理 … 不可用 … 回退到国内镜像站`：代理节点失效，本次已自动改走镜像站继续部署（换 builder 冷构建，较慢）。事后按上文“构建代理”一节检查服务并更换节点；节点恢复后下一次部署会回到代理 builder，再冷构建一次。
 - 部署启动就失败并提示“构建代理 … 不可用”：只在显式设置了 `DEPLOY_BUILD_PROXY_URL` 时出现，不会改动服务器。去掉该变量使用默认（自动回退），或按上文“构建代理”一节检查服务并更换节点。
 - 构建没有报错但长时间停在某一步（例如拉基础镜像、`apk add`、`cargo fetch`、`npm ci`）：通常是冷构建在下载基础镜像。
