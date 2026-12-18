@@ -653,8 +653,10 @@ pub(crate) async fn create_install_command(
         tracing::error!(%error, request_id = request_id.as_str(), "创建 Agent 安装命令事务失败");
         ApiError::internal(request_id.as_str())
     })?;
-    let agent: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT node_id,revoked_at FROM agents WHERE id=? AND archived_at IS NULL")
+    // 已登记但没有任何有效凭证族（例如因 refresh token 复用被整族撤销）时，节点本机仍留着同一 Agent ID 的
+    // 失效凭证；命令不带 rebind 标记的话安装器会跳过重新登记，节点无法恢复。
+    let agent: Option<(String, Option<String>, bool)> =
+        sqlx::query_as("SELECT a.node_id,a.revoked_at,a.registered_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM agent_credential_families f WHERE f.agent_id=a.id AND f.revoked_at IS NULL) AND EXISTS(SELECT 1 FROM nodes n WHERE n.id=a.node_id AND n.archived_at IS NULL) FROM agents a WHERE a.id=? AND a.archived_at IS NULL")
             .bind(&agent_id)
             .fetch_optional(&mut *transaction)
             .await
@@ -662,9 +664,10 @@ pub(crate) async fn create_install_command(
                 tracing::error!(%error, request_id = request_id.as_str(), agent_id = %agent_id, "查询 Agent 安装命令目标失败");
                 ApiError::internal(request_id.as_str())
             })?;
-    let Some((node_id, revoked_at)) = agent else {
+    let Some((node_id, revoked_at, credentials_lost)) = agent else {
         return Err(ApiError::not_found(request_id.as_str()));
     };
+    let rebind = revoked_at.is_some() || credentials_lost;
     let enrollment = auth::issue_enrollment(&mut transaction, &agent_id, Some(actor.id.as_str()))
         .await
         .map_err(|error| {
@@ -678,7 +681,7 @@ pub(crate) async fn create_install_command(
         "agent",
         &agent_id,
         request_id.as_str(),
-        json!({"rebind":revoked_at.is_some()}),
+        json!({"rebind":rebind}),
     )
     .await
     .map_err(|error| {
@@ -732,7 +735,7 @@ pub(crate) async fn create_install_command(
             &capability_public_key,
             &release_public_key,
             &enrollment.token,
-            revoked_at.is_some(),
+            rebind,
         ),
         agent_id,
         enrollment_token: enrollment.token,

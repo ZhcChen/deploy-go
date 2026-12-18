@@ -325,6 +325,118 @@ async fn installer_route_ignores_request_host_and_contains_no_credentials() {
     assert!(!script.contains("dga_"));
 }
 
+/// 2026-12 生产节点01：凭证族因 refresh token 复用被整族撤销，Agent 本身仍是“身份有效”。
+/// 重新生成的命令必须带 rebind 标记，否则安装器因本机已有同一 Agent ID 的凭证而跳过登记。
+#[tokio::test]
+async fn agent_without_an_active_credential_family_receives_a_rebind_command() {
+    let (app, pool) = test_app().await;
+    let (cookie, csrf) = admin_session(app.clone()).await;
+    let created = create_agent(app.clone(), &cookie, &csrf, "production-01").await;
+    let agent_id = created["agent"]["id"].as_str().unwrap();
+    let install_command = |app: axum::Router| {
+        let (cookie, csrf) = (cookie.clone(), csrf.clone());
+        async move {
+            let response = json_request(
+                app,
+                "POST",
+                &format!("/api/v1/agents/{agent_id}/install-command"),
+                json!(null),
+                &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            response_json(response).await
+        }
+    };
+
+    // 从未登记：全新安装，不需要 rebind。
+    let fresh = install_command(app.clone()).await;
+    assert!(
+        !fresh["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("DEPLOY_GO_AGENT_REBIND")
+    );
+    let enrolled = json_request(
+        app.clone(),
+        "POST",
+        "/api/v1/agent/enroll",
+        enrollment_body(agent_id, fresh["enrollment_token"].as_str().unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(enrolled.status(), StatusCode::OK);
+    let enrolled = response_json(enrolled).await;
+
+    // 已登记且凭证族有效：重跑安装器只升级，不重新登记。
+    let healthy = install_command(app.clone()).await;
+    assert!(
+        !healthy["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("DEPLOY_GO_AGENT_REBIND")
+    );
+
+    // 复用检测撤销整个凭证族，Agent 未被管理员撤销。
+    let original = enrolled["refresh_token"].as_str().unwrap();
+    assert_eq!(
+        refresh_agent(app.clone(), original, "rotation_00000001")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        refresh_agent(app.clone(), original, "rotation_00000002")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let revoked_at: Option<String> = sqlx::query_scalar("SELECT revoked_at FROM agents WHERE id=?")
+        .bind(agent_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(revoked_at, None);
+
+    // 已归档节点保持原行为：不因凭证族失效就自动变成重新绑定。
+    sqlx::query("UPDATE nodes SET archived_at='2026-01-01T00:00:00Z' WHERE id=(SELECT node_id FROM agents WHERE id=?)")
+        .bind(agent_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let archived = install_command(app.clone()).await;
+    assert!(
+        !archived["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("DEPLOY_GO_AGENT_REBIND")
+    );
+    sqlx::query(
+        "UPDATE nodes SET archived_at=NULL WHERE id=(SELECT node_id FROM agents WHERE id=?)",
+    )
+    .bind(agent_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let recovery = install_command(app.clone()).await;
+    assert!(
+        recovery["install_command"]
+            .as_str()
+            .unwrap()
+            .contains("'DEPLOY_GO_AGENT_REBIND=1'")
+    );
+    let rebound = json_request(
+        app,
+        "POST",
+        "/api/v1/agent/enroll",
+        enrollment_body(agent_id, recovery["enrollment_token"].as_str().unwrap()),
+        &[],
+    )
+    .await;
+    assert_eq!(rebound.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn revoked_agent_receives_an_explicit_rebind_command() {
     let (app, _) = test_app().await;

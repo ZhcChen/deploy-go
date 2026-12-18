@@ -52,7 +52,12 @@ Agent 会退避重连。access token 有效期为 30 分钟，并在到期前通
 
 修复（0.3.38 起）：Agent 在独立任务中持锁完成刷新，调用方取消不再中断刷新；服务端对“确认之前就已开始的同一 `rotation_id` 请求”返回 401 `rotation_already_confirmed`，不撤销凭证族，确认之后才发出的请求仍按复用撤销。
 
-恢复：凭证族已撤销的节点无法自愈，重启 Agent 无效，也收不到自动升级；按下方“撤销与重新绑定”处理（需对该节点的明确授权）。注意此时 Agent 的“身份状态”仍显示有效：控制台只在 Agent 已被管理员撤销时才生成带 `DEPLOY_GO_AGENT_REBIND=1` 的安装命令，不带该标记时安装器会因本机已有同一 Agent ID 的凭证而跳过重新登记。所以必须先在节点详情“协同程序”页签点“撤销节点身份”，再点“重新生成安装命令”，并核对命令里带有 rebind 标记。只读核对：
+恢复：凭证族已撤销的节点无法自愈，重启 Agent 无效，也收不到自动升级；按下方“撤销与重新绑定”处理（需对该节点的明确授权）。注意此时 Agent 的“身份状态”仍显示有效。安装命令不带 `DEPLOY_GO_AGENT_REBIND=1` 时，安装器会因本机已有同一 Agent ID 的凭证而跳过重新登记，所以运行前必须核对命令里带有 rebind 标记：
+
+- 含“已登记过且没有任何有效凭证族时自动带 rebind 标记”修复的控制面（0.3.38 之后的部署）：直接在节点详情“协同程序”页签点“重新生成安装命令”即可，审计 `agent.install_command.create` 的 `rebind` 为 `true`。两种情况不会自动带标记，仍要先点“撤销节点身份”：节点已归档；凭证族没有被撤销、只是 refresh token 过期（节点离线超过凭证有效期，刷新只返回 401，凭证族仍算有效，此时直接重新登记会得到 409 `agent_already_registered`）。
+- 0.3.38 及更早的控制面只在 Agent 已被管理员撤销时才带该标记：要先点“撤销节点身份”，再点“重新生成安装命令”。
+
+只读核对：
 
 ```bash
 sqlite3 -readonly /var/lib/deploy-go/deploy-go.db "select f.revoked_at,f.revoke_reason from agent_credential_families f where f.agent_id='<agent_id>' order by created_at desc limit 1;"
