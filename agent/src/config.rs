@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::storage_cleanup::{
     DEFAULT_DEPLOYMENT_RETENTION_SECONDS, DEFAULT_STORAGE_CLEANUP_INTERVAL_SECONDS,
-    DEFAULT_TASK_RETENTION_SECONDS,
+    DEFAULT_TASK_RETENTION_SECONDS, deployment_retention_from,
 };
 
 const DEFAULT_HEARTBEAT_SECONDS: u64 = 30;
@@ -80,11 +80,10 @@ impl Config {
                 .and_then(|value| value.parse::<u64>().ok().filter(|&value| value > 0))
                 .unwrap_or(DEFAULT_TASK_RETENTION_SECONDS),
         );
-        config.deployment_retention = Duration::from_secs(
+        config.deployment_retention = deployment_retention_from(
             env::var("DEPLOY_GO_AGENT_DEPLOYMENT_RETENTION_SECONDS")
                 .ok()
-                .and_then(|value| value.parse::<u64>().ok().filter(|&value| value > 0))
-                .unwrap_or(DEFAULT_DEPLOYMENT_RETENTION_SECONDS),
+                .as_deref(),
         );
         config.storage_cleanup_interval = Duration::from_secs(
             env::var("DEPLOY_GO_AGENT_STORAGE_CLEANUP_INTERVAL_SECONDS")

@@ -366,14 +366,23 @@ async fn storage_cleanup_loop(
 }
 
 async fn storage_cleanup_once(cleanup: StorageCleanup) {
-    cleanup
-        .cleanup_runner_sources(&deploy_go_agent::runner_service::RunnerServiceClient::new(
-            deploy_go_agent::runner_service::DEFAULT_RUNNER_SOCKET_PATH.into(),
-        ))
-        .await;
-    let report = tokio::task::spawn_blocking(move || cleanup.run_once())
+    let runner = deploy_go_agent::runner_service::RunnerServiceClient::new(
+        deploy_go_agent::runner_service::DEFAULT_RUNNER_SOCKET_PATH.into(),
+    );
+    cleanup.cleanup_runner_sources(&runner).await;
+    // 部署工作目录由 runner 身份创建，Agent 无权删除：broker 可达时，过期目录只记入报告，
+    // 再逐个交给 broker 删除。没有 broker 的环境保持原行为，由 run_once 自己删除。
+    let delegated = runner.probe().await;
+    let sweep = cleanup.clone().with_delegated_deployment_roots(delegated);
+    let mut report = tokio::task::spawn_blocking(move || sweep.run_once())
         .await
         .unwrap_or_default();
+    let expired = std::mem::take(&mut report.expired_deployment_roots);
+    if !expired.is_empty() {
+        report.removed_deployment_dirs += cleanup
+            .reclaim_expired_deployment_roots(&runner, expired)
+            .await;
+    }
     if report.removed_task_dirs == 0
         && report.removed_deployment_dirs == 0
         && report.reclaimed_deployments == 0

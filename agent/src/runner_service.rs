@@ -50,6 +50,10 @@ enum RequestAction {
     /// 查询 broker 当前的并发上限。旧 broker 不认识该动作，会返回 `invalid_request`，
     /// 客户端据此按“不支持并发”处理；旧 Agent 从不发送它。
     Capacity,
+    /// 让 broker 删除一个超过保留期的部署工作目录，`task_id` 字段携带部署目录名（不是任务）。
+    /// 请求结构不变：新旧版本混跑时旧 broker 只是不认识该动作，返回 `invalid_request`，
+    /// Agent 据此按原方式自己尝试。broker 不读取任何任务文件，只在固定的受管目录下按名字删除。
+    ReclaimDeployment,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +95,115 @@ enum RunnerReply {
 struct ActiveTasks {
     max: usize,
     ids: tokio::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// 是否正在删除过期部署目录；同一时刻只删一个，避免多个删除同时占满磁盘 IO。
+    reclaiming: std::sync::atomic::AtomicBool,
+    /// 部署工作目录的保留期：broker 启动时从自己的本机配置读取，不采信请求方的值。
+    deployment_retention: std::time::Duration,
+}
+
+/// 删除结束（包括 panic）时复位标记，否则之后的回收请求会一直被拒绝。
+#[cfg(any(target_os = "linux", test))]
+struct ReclaimGuard(Arc<ActiveTasks>);
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for ReclaimGuard {
+    fn drop(&mut self) {
+        self.0
+            .reclaiming
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// 单个部署目录的删除时限。超时后已删除的部分不回滚，目录的修改时间尽量恢复，下一轮继续。
+const RECLAIM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// 删除一个超过保留期的部署工作目录。部署目录由 runner 身份创建（`2750`），只有 broker（root）能删除。
+///
+/// 哪些部署仍在使用由 Agent 判定（它拥有任务 journal）；broker 不读取任何任务文件，只独立强制三件事：
+/// 目标固定在 `data_dir/apps/deployments/<name>`、它是真实目录、修改时间早于 broker 自己配置的保留期。
+/// 路径从 `data_dir` 起逐级以不跟随符号链接的方式打开，删除全程相对已打开的目录句柄：
+/// `apps` 与 `apps/deployments` 对 runner 身份可写，按完整路径删除会被符号链接替换引到受管目录之外。
+#[cfg(any(target_os = "linux", test))]
+async fn reclaim_deployment(
+    active_tasks: &Arc<ActiveTasks>,
+    data_dir: PathBuf,
+    name: String,
+    retention: std::time::Duration,
+    deadline: std::time::Duration,
+) -> Result<(), &'static str> {
+    if retention.is_zero() {
+        return Err("reclaim_disabled");
+    }
+    let deployment = name.clone();
+    let outcome = run_exclusive_reclaim(active_tasks, move || {
+        crate::safe_remove::remove_below(
+            &data_dir,
+            &Path::new("apps").join("deployments").join(&name),
+            &crate::safe_remove::Requirements {
+                directory_only: true,
+                min_age: Some(retention),
+                deadline: Some(std::time::Instant::now() + deadline),
+            },
+        )
+    })
+    .await?;
+    match outcome {
+        Ok(()) => {
+            tracing::info!(
+                diagnostic_event = "runner_deployment_root_reclaimed",
+                deployment_id = deployment.as_str(),
+                "已回收过期部署工作目录"
+            );
+            Ok(())
+        }
+        Err(crate::safe_remove::RemoveError::Missing) => Err("reclaim_not_found"),
+        Err(crate::safe_remove::RemoveError::TooRecent) => Err("reclaim_not_expired"),
+        Err(error) => {
+            tracing::warn!(
+                diagnostic_event = "runner_deployment_root_reclaim_failed",
+                deployment_id = deployment.as_str(),
+                error = %error,
+                "过期部署工作目录回收失败"
+            );
+            Err("reclaim_failed")
+        }
+    }
+}
+
+/// 在阻塞线程里执行一次删除，同一时刻只允许一个；已有一个在进行时返回 `runner_busy`。
+///
+/// 占用标记随删除线程释放，而不是随本 future：等待方被丢弃时删除仍在进行，不能提前放行下一个。
+#[cfg(any(target_os = "linux", test))]
+async fn run_exclusive_reclaim<F>(
+    active_tasks: &Arc<ActiveTasks>,
+    work: F,
+) -> Result<Result<(), crate::safe_remove::RemoveError>, &'static str>
+where
+    F: FnOnce() -> Result<(), crate::safe_remove::RemoveError> + Send + 'static,
+{
+    if active_tasks
+        .reclaiming
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return Err("runner_busy");
+    }
+    let guard = ReclaimGuard(Arc::clone(active_tasks));
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+    .map_err(|_| "reclaim_failed")
+}
+
+/// broker 自己读取保留期（runner 单元与 Agent 共用同一份本机配置，解析规则也相同）。
+#[cfg(any(target_os = "linux", test))]
+fn deployment_retention_from_env() -> std::time::Duration {
+    crate::storage_cleanup::deployment_retention_from(
+        std::env::var("DEPLOY_GO_AGENT_DEPLOYMENT_RETENTION_SECONDS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -99,7 +212,16 @@ impl ActiveTasks {
         Self {
             max: max.max(1),
             ids: tokio::sync::Mutex::new(std::collections::BTreeSet::new()),
+            reclaiming: std::sync::atomic::AtomicBool::new(false),
+            deployment_retention: std::time::Duration::from_secs(
+                crate::storage_cleanup::DEFAULT_DEPLOYMENT_RETENTION_SECONDS,
+            ),
         }
+    }
+
+    fn with_deployment_retention(mut self, retention: std::time::Duration) -> Self {
+        self.deployment_retention = retention;
+        self
     }
 
     /// 启动一个 runner 前占用名额。已在集合内（重复启动）或名额用尽都返回 `runner_busy`。
@@ -142,6 +264,30 @@ pub fn advertises_concurrent_deployments(broker_capacity: Option<u16>) -> bool {
     broker_capacity.is_some_and(|capacity| capacity > 1)
 }
 
+/// `RunnerServiceClient::reclaim_deployment` 的失败原因。
+#[derive(Debug)]
+pub enum ReclaimError {
+    /// broker 不认识该动作（旧版本）或认为请求不合法。
+    Unsupported,
+    /// broker 正在删除另一个部署目录。
+    Busy,
+    /// broker 拒绝或删除失败，附带错误码。
+    Rejected(String),
+    /// 连接失败或超时。
+    Transport(std::io::Error),
+}
+
+impl std::fmt::Display for ReclaimError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => formatter.write_str("invalid_request"),
+            Self::Busy => formatter.write_str("runner_busy"),
+            Self::Rejected(code) => formatter.write_str(code),
+            Self::Transport(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RunnerServiceClient {
     socket_path: PathBuf,
@@ -159,6 +305,30 @@ impl RunnerServiceClient {
 
     pub async fn cleanup(&self, task_id: &str) -> std::io::Result<()> {
         accepted(self.request(RequestAction::Cleanup, task_id, None).await?)
+    }
+
+    /// 请求 broker 删除一个超过保留期的部署工作目录，等它删完才返回。
+    pub async fn reclaim_deployment(&self, deployment_id: &str) -> Result<(), ReclaimError> {
+        let response = tokio::time::timeout(
+            RECLAIM_DEADLINE + REQUEST_TIMEOUT,
+            self.request_inner(RequestAction::ReclaimDeployment, deployment_id, None),
+        )
+        .await
+        .map_err(|_| {
+            ReclaimError::Transport(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "runner request timed out",
+            ))
+        })?
+        .map_err(ReclaimError::Transport)?;
+        if response.accepted {
+            return Ok(());
+        }
+        Err(match response.error_code.as_deref() {
+            Some("invalid_request") => ReclaimError::Unsupported,
+            Some("runner_busy") => ReclaimError::Busy,
+            code => ReclaimError::Rejected(code.unwrap_or("runner_launch_rejected").to_owned()),
+        })
     }
 
     pub async fn cancel(&self, task_id: &str, grace: std::time::Duration) -> std::io::Result<()> {
@@ -463,7 +633,9 @@ async fn serve(
             recovered.len()
         );
     }
-    let active_tasks = Arc::new(ActiveTasks::new(max_concurrent));
+    let active_tasks = Arc::new(
+        ActiveTasks::new(max_concurrent).with_deployment_retention(deployment_retention_from_env()),
+    );
     active_tasks
         .seed(recovered.iter().map(|(task_id, _, _)| task_id.clone()))
         .await;
@@ -521,26 +693,31 @@ async fn serve(
                 }
                 Err(_) => Err("unauthorized_peer"),
             };
-            match reply {
-                Ok(RunnerReply::Launch(response)) => {
-                    let _ = write_frame(&mut stream, &response).await;
-                }
-                Ok(RunnerReply::Version(response)) => {
-                    let _ = write_frame(&mut stream, &response).await;
-                }
-                Ok(RunnerReply::Capacity(response)) => {
-                    let _ = write_frame(&mut stream, &response).await;
-                }
-                Err(code) => {
-                    let response = LaunchResponse {
-                        version: PROTOCOL_VERSION,
-                        accepted: false,
-                        error_code: Some(code.to_owned()),
-                    };
-                    let _ = write_frame(&mut stream, &response).await;
-                }
-            }
+            write_reply(&mut stream, reply).await;
         });
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn write_reply(stream: &mut UnixStream, reply: Result<RunnerReply, &'static str>) {
+    match reply {
+        Ok(RunnerReply::Launch(response)) => {
+            let _ = write_frame(stream, &response).await;
+        }
+        Ok(RunnerReply::Version(response)) => {
+            let _ = write_frame(stream, &response).await;
+        }
+        Ok(RunnerReply::Capacity(response)) => {
+            let _ = write_frame(stream, &response).await;
+        }
+        Err(code) => {
+            let response = LaunchResponse {
+                version: PROTOCOL_VERSION,
+                accepted: false,
+                error_code: Some(code.to_owned()),
+            };
+            let _ = write_frame(stream, &response).await;
+        }
     }
 }
 
@@ -576,6 +753,29 @@ async fn handle_request(
         return Ok(RunnerReply::Capacity(CapacityResponse {
             version: PROTOCOL_VERSION,
             max_concurrent_tasks: u16::try_from(active_tasks.max).unwrap_or(1),
+        }));
+    }
+    if matches!(request.action, RequestAction::ReclaimDeployment) {
+        // `task_id` 在这里是部署目录名：与任务标识同一套字符集，不含路径分隔符与 `.`。
+        if request.version != PROTOCOL_VERSION
+            || !valid_task_id(&request.task_id)
+            || request.cancel_grace_millis.is_some()
+        {
+            return Err("invalid_request");
+        }
+        let data_dir = task_root.parent().ok_or("invalid_request")?.to_owned();
+        reclaim_deployment(
+            &active_tasks,
+            data_dir,
+            request.task_id,
+            active_tasks.deployment_retention,
+            RECLAIM_DEADLINE,
+        )
+        .await?;
+        return Ok(RunnerReply::Launch(LaunchResponse {
+            version: PROTOCOL_VERSION,
+            accepted: true,
+            error_code: None,
         }));
     }
     if request.version != PROTOCOL_VERSION || !valid_task_id(&request.task_id) {
@@ -616,6 +816,8 @@ async fn handle_request(
             {
                 return Err("cleanup_task_not_terminal");
             }
+            // 这里有意同步删除：清理的占位与启动名额共用一个集合，broker 是单线程运行时，
+            // 同步执行期间别的请求只是排队；挪到阻塞线程后，同时到达的启动会看到占位而被拒绝。
             crate::storage_cleanup::cleanup_executor_terminal_sources(
                 &task_dir, &journal, data_dir,
             );
@@ -1328,6 +1530,54 @@ async fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> st
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
+/// 供本 crate 其他模块的测试使用的 broker 替身。
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// 在临时套接字上用真实的请求处理逻辑提供服务（不校验对端身份，任务相关身份取当前用户）。
+    pub(crate) fn spawn_broker(socket: &Path, task_root: PathBuf) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        let active_tasks = Arc::new(ActiveTasks::new(1));
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let reply = handle_request(
+                    &mut stream,
+                    &task_root,
+                    uid,
+                    uid,
+                    gid,
+                    Arc::clone(&active_tasks),
+                )
+                .await;
+                write_reply(&mut stream, reply).await;
+            }
+        })
+    }
+
+    /// 对任何请求都回同一个错误码并计数：模拟旧版本（`invalid_request`）或正忙（`runner_busy`）的 broker。
+    pub(crate) fn spawn_rejecting_broker(
+        socket: &Path,
+        code: &'static str,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(socket).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let length = stream.read_u32().await.unwrap() as usize;
+                let mut bytes = vec![0; length];
+                stream.read_exact(&mut bytes).await.unwrap();
+                requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                write_reply(&mut stream, Err(code)).await;
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1423,6 +1673,296 @@ mod tests {
             tasks.release("task_loop").await;
         }
         tasks.try_acquire("task_final").await.unwrap();
+    }
+
+    fn deployment_fixture(data: &Path, name: &str, modified_secs_ago: Option<u64>) -> PathBuf {
+        let root = data.join("apps").join("deployments").join(name);
+        std::fs::create_dir_all(root.join("checkout")).unwrap();
+        std::fs::write(root.join("checkout").join("Makefile"), "build:\n").unwrap();
+        if let Some(ago) = modified_secs_ago {
+            let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            std::fs::File::open(&root)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        root
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// 线上超过保留期的部署目录一直没被回收：目录属主是 runner（2750），Agent 自己删除必然失败。
+    /// broker 按名字删除，并独立核对“是受管目录下的真实目录、且已超过保留期”。
+    #[tokio::test]
+    async fn reclaim_removes_only_an_expired_real_directory_below_the_managed_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path().join("data");
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir_all(outside.join("deployment_victim")).unwrap();
+        std::fs::write(outside.join("deployment_victim").join("keep"), "x").unwrap();
+        let retention = std::time::Duration::from_secs(30 * DAY);
+        let deadline = std::time::Duration::from_secs(60);
+        let tasks = Arc::new(ActiveTasks::new(1));
+        // 回收不占用启动名额，串行节点上有任务在跑也不受影响。
+        tasks.try_acquire("task_running").await.unwrap();
+        let reclaim = |name: &str, retention| {
+            reclaim_deployment(&tasks, data.clone(), name.to_owned(), retention, deadline)
+        };
+        let idle = || !tasks.reclaiming.load(std::sync::atomic::Ordering::Acquire);
+
+        let expired = deployment_fixture(&data, "deployment_expired", Some(31 * DAY));
+        assert_eq!(reclaim("deployment_expired", retention).await, Ok(()));
+        assert!(!expired.exists());
+        assert!(idle());
+
+        // 请求方说过期不算数：broker 按自己的保留期核对。
+        let recent = deployment_fixture(&data, "deployment_recent", Some(29 * DAY));
+        assert_eq!(
+            reclaim("deployment_recent", retention).await,
+            Err("reclaim_not_expired")
+        );
+        assert!(recent.join("checkout").join("Makefile").is_file());
+        assert!(idle());
+
+        assert_eq!(
+            reclaim("deployment_absent", retention).await,
+            Err("reclaim_not_found")
+        );
+
+        // 保留期为 0 表示不按年龄回收。
+        let kept = deployment_fixture(&data, "deployment_kept", Some(31 * DAY));
+        assert_eq!(
+            reclaim("deployment_kept", std::time::Duration::ZERO).await,
+            Err("reclaim_disabled")
+        );
+        assert!(kept.is_dir());
+
+        // 名字指向符号链接：拒绝，链接和它指向的内容都不动。
+        let link = data
+            .join("apps")
+            .join("deployments")
+            .join("deployment_link");
+        std::os::unix::fs::symlink(outside.join("deployment_victim"), &link).unwrap();
+        assert_eq!(
+            reclaim("deployment_link", retention).await,
+            Err("reclaim_failed")
+        );
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        // 整个 apps/deployments 被换成指向外部的符号链接：外部同名目录不受影响。
+        let hijacked = fixture.path().join("hijacked");
+        std::fs::create_dir_all(hijacked.join("apps")).unwrap();
+        std::os::unix::fs::symlink(&outside, hijacked.join("apps").join("deployments")).unwrap();
+        let victim = std::fs::File::open(outside.join("deployment_victim")).unwrap();
+        victim
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            reclaim_deployment(
+                &tasks,
+                hijacked,
+                "deployment_victim".to_owned(),
+                retention,
+                deadline
+            )
+            .await,
+            Err("reclaim_failed")
+        );
+        assert!(outside.join("deployment_victim").join("keep").is_file());
+        assert!(idle());
+        assert!(tasks.contains("task_running").await);
+    }
+
+    #[tokio::test]
+    async fn only_one_reclaim_runs_at_a_time_and_the_marker_follows_the_deleting_thread() {
+        let tasks = Arc::new(ActiveTasks::new(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = tokio::spawn({
+            let tasks = Arc::clone(&tasks);
+            async move {
+                run_exclusive_reclaim(&tasks, move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            }
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        // 第一个删除还在进行：第二个被拒绝，它的工作一步都不执行。
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second = run_exclusive_reclaim(&tasks, {
+            let ran = Arc::clone(&ran);
+            move || {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
+        assert!(matches!(second, Err("runner_busy")));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 等待方消失（请求方断开）不等于删除结束：仍然不能放行下一个。
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(matches!(
+            run_exclusive_reclaim(&tasks, || Ok(())).await,
+            Err("runner_busy")
+        ));
+
+        // 删除线程结束后标记复位，可以再来。
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tasks.reclaiming.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "占用标记没有复位");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(matches!(
+            run_exclusive_reclaim(&tasks, || Ok(())).await,
+            Ok(Ok(()))
+        ));
+        // 删除失败、线程 panic 同样复位。
+        assert!(matches!(
+            run_exclusive_reclaim(&tasks, || Err(crate::safe_remove::RemoveError::TooDeep)).await,
+            Ok(Err(crate::safe_remove::RemoveError::TooDeep))
+        ));
+        assert!(matches!(
+            run_exclusive_reclaim(&tasks, || panic!("删除线程异常")).await,
+            Err("reclaim_failed")
+        ));
+        assert!(!tasks.reclaiming.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    async fn reclaim_request(
+        data: &Path,
+        request: serde_json::Value,
+    ) -> Result<LaunchResponse, &'static str> {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_frame(&mut client, &request).await.unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        match handle_request(
+            &mut server,
+            &data.join("tasks"),
+            uid,
+            uid,
+            gid,
+            Arc::new(ActiveTasks::new(1)),
+        )
+        .await
+        {
+            Ok(RunnerReply::Launch(response)) => Ok(response),
+            Ok(_) => panic!("回收请求只应得到 LaunchResponse"),
+            Err(code) => Err(code),
+        }
+    }
+
+    /// 请求只能携带一个不含路径分隔符的名字；其余形态一律在动文件系统之前拒绝。
+    #[tokio::test]
+    async fn reclaim_request_accepts_only_a_plain_deployment_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path().join("data");
+        std::fs::create_dir_all(data.join("tasks")).unwrap();
+        let expired = deployment_fixture(&data, "deployment_expired", Some(31 * DAY));
+        // tasks 目录与部署目录同级：名字里带 `..` 就能指到它。
+        let request = |task_id: &str| serde_json::json!({"version": 1, "action": "reclaim_deployment", "task_id": task_id, "cancel_grace_millis": null});
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../../tasks",
+            "deployment_expired/checkout",
+            "/etc",
+            "deployment expired",
+            &"a".repeat(129),
+        ] {
+            assert_eq!(
+                reclaim_request(&data, request(bad)).await.err(),
+                Some("invalid_request"),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            reclaim_request(
+                &data,
+                serde_json::json!({"version": 2, "action": "reclaim_deployment", "task_id": "deployment_expired", "cancel_grace_millis": null})
+            )
+            .await
+            .err(),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            reclaim_request(
+                &data,
+                serde_json::json!({"version": 1, "action": "reclaim_deployment", "task_id": "deployment_expired", "cancel_grace_millis": 1})
+            )
+            .await
+            .err(),
+            Some("invalid_request")
+        );
+        // 请求结构拒绝未知字段：无法附带路径。
+        assert_eq!(
+            reclaim_request(
+                &data,
+                serde_json::json!({"version": 1, "action": "reclaim_deployment", "task_id": "deployment_expired", "cancel_grace_millis": null, "path": "/etc"})
+            )
+            .await
+            .err(),
+            Some("invalid_request")
+        );
+        assert!(expired.join("checkout").join("Makefile").is_file());
+        assert!(data.join("tasks").is_dir());
+
+        // 合法请求：目录从任务根目录的上一级推导，保留期是 broker 自己的（这里为默认 30 天）。
+        assert_eq!(
+            reclaim_request(&data, request("deployment_absent"))
+                .await
+                .err(),
+            Some("reclaim_not_found")
+        );
+        let response = reclaim_request(&data, request("deployment_expired"))
+            .await
+            .unwrap();
+        assert!(response.accepted);
+        assert!(!expired.exists());
+    }
+
+    /// 旧 broker 不认识新动作时回 `invalid_request`，客户端据此区分“不支持”“正忙”和其他失败。
+    #[tokio::test]
+    async fn reclaim_client_distinguishes_unsupported_busy_and_rejected() {
+        let fixture = tempfile::tempdir().unwrap();
+        for (code, name) in [
+            ("invalid_request", "legacy"),
+            ("runner_busy", "busy"),
+            ("reclaim_not_expired", "recent"),
+        ] {
+            let socket = fixture.path().join(format!("{name}.sock"));
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let broker = test_support::spawn_rejecting_broker(&socket, code, Arc::clone(&requests));
+            let outcome = RunnerServiceClient::new(socket)
+                .reclaim_deployment("deployment_01")
+                .await;
+            match (code, outcome) {
+                ("invalid_request", Err(ReclaimError::Unsupported))
+                | ("runner_busy", Err(ReclaimError::Busy)) => {}
+                ("reclaim_not_expired", Err(ReclaimError::Rejected(rejected))) => {
+                    assert_eq!(rejected, "reclaim_not_expired");
+                }
+                (code, outcome) => panic!("{code}: {outcome:?}"),
+            }
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            broker.abort();
+        }
+        assert!(matches!(
+            RunnerServiceClient::new(fixture.path().join("absent.sock"))
+                .reclaim_deployment("deployment_01")
+                .await,
+            Err(ReclaimError::Transport(_))
+        ));
     }
 
     #[test]

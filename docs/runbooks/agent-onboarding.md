@@ -105,6 +105,9 @@ Agent 执行节点默认只保留受管任务与部署工作目录到保留期�
 首次扫描立即执行，不等待第一个间隔。Agent 把终态结果写入 journal 后，会在后台立即回收该任务
 引用的 `checkout`/`staging`/`artifact.tar`，journal 仍保留用于断线后的结果重放与诊断。
 同一部署仍存在其他活跃任务时，回收会暂缓，避免复用工作目录的任务被误删。
+超过保留期的部署工作目录属主是 runner 身份，Agent 自己删不掉：由 Agent 判定哪些目录过期且没有任务在用，
+再逐个把目录名交给 runner broker 删除，broker 按自己读到的保留期再核对一次。两个服务读同一份
+`/etc/deploy-go-agent/config`，修改保留期后要同时重启 `deploy-go-agent` 与 `deploy-go-agent-runner`。
 
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |

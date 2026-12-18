@@ -168,11 +168,39 @@ Agent 对 `tasks/` 与 `apps/deployments/` 的回收不是“删除正在运行�
 （默认 1 小时）周期执行；终态结果发送后 checkout/staging 会先被后台回收，同一部署仍有活跃任务
 时会暂缓回收，等待后续扫描处理。
 
+部署工作目录由 runner 身份创建（属主 `deploy-go-runner`、权限 `2750`），Agent 自己无权删除。超过保留期的目录这样回收：
+
+- Agent 每轮扫描判定哪些部署目录已超过 `DEPLOY_GO_AGENT_DEPLOYMENT_RETENTION_SECONDS` 且没有任务在用，
+  再逐个向 runner broker（root）发 `reclaim_deployment` 请求，请求里只有部署目录名。
+- broker 不读任何任务文件，只独立核对三件事：目标在 `apps/deployments` 下、是真实目录（不是符号链接）、
+  修改时间早于 broker 自己读到的保留期；核对通过后删除，删完才应答。同一时刻只删一个，单个目录最长 10 分钟。
+- 成功时 `deploy-go-agent-runner` 日志输出 `已回收过期部署工作目录`
+  （`diagnostic_event="runner_deployment_root_reclaimed"`，带 `deployment_id`），Agent 的
+  `执行节点存储回收完成` 行里 `removed_deployment_dirs` 计入这些目录。
+- 失败时 broker 输出 `过期部署工作目录回收失败`（`runner_deployment_root_reclaim_failed`），Agent 输出
+  `Runner 未能回收过期部署目录` 并带错误码：`reclaim_not_expired`（broker 认为未过期，通常是两个服务读到的
+  保留期不一致）、`reclaim_failed`（删除出错，原因看 broker 日志；目录层数超过 256、超时、名字指向符号链接都在此列）。
+  失败的目录保持原样，修改时间尽量恢复，下一轮继续尝试。
+- Agent 输出 `Runner 正在回收其他部署目录，留待下一轮` 或 `有活动任务尚未写入任务描述，过期部署目录回收留待下一轮`
+  属于正常顺延；连续多轮都是这两条才需要排查（前者看 broker 是否有删除卡住，后者看是否有任务长期停在执行中）。
+
+注意事项：
+
+- 修改保留期后要同时重启 `deploy-go-agent` 与 `deploy-go-agent-runner`：两者各自在启动时读取配置，
+  只重启一个会出现 `reclaim_not_expired` 或迟迟不回收。
+- prepare 成功后一直等待手动发布的部署，暂存内容同样在保留期（默认 30 天）后回收；此后再点发布会因暂存内容缺失而失败，
+  需要重新发起部署。回收与同一部署的新任务恰好同时开始时结果相同。
+- 0.3.38 及更早版本没有这条通道，Agent 日志会每小时对每个超期目录输出一条 `存储目录回收失败 … Permission denied`，
+  目录只增不减。升级后的第一轮扫描逐个清掉积压，积压多时这一轮会持续较久，期间不影响任务启动与取消。
+- Agent 已升级而 broker 还是旧进程时，broker 对该请求回 `invalid_request`，Agent 退回自己删除（仍会 `Permission denied`）；
+  重启 `deploy-go-agent-runner` 后恢复。
+
 处理步骤：
 
 1. 先确认节点 Agent 已是含本地存储回收的版本，并核对 `/etc/deploy-go-agent/config` 中的三个
    `DEPLOY_GO_AGENT_*_RETENTION_SECONDS` / `DEPLOY_GO_AGENT_STORAGE_CLEANUP_INTERVAL_SECONDS`。
-2. 查看 Agent 最近日志中 `执行节点存储回收完成` 的行，确认没有持续删除失败或越界告警。
+2. 查看 Agent 最近日志中 `执行节点存储回收完成` 的行，确认没有持续删除失败或越界告警；过期部署目录的回收看
+   `journalctl -u deploy-go-agent-runner` 中的 `已回收过期部署工作目录` 与 `过期部署工作目录回收失败`。
 3. 占用仍高时用 `du -sh /var/lib/deploy-go-agent/tasks /var/lib/deploy-go-agent/apps/deployments`
    做只读定位；不要手工删除 journal，避免破坏断线重放。
 4. 若某个部署目录被保护且长时间不释放，先在主控确认部署已终态且无重试/手动发布排队；确认后
