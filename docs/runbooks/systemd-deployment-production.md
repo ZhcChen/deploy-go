@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-本手册用于把 Deploy Go API 与 Web 管理端部署到唯一的正式环境服务器，使用 systemd 管理服务。正式域名是 `https://deploy.quanxinfu.com`。`qfy-test2` 与 `qfy-test` 是本机 SSH config 中指向同一台 Deploy Go 正式环境服务器的两个连接别名：`qfy-test2` 为内网直连别名，是默认部署入口；`qfy-test` 为公网入口别名，不在内网时通过 `DEPLOY_HOST=qfy-test` 覆盖使用。业务节点机器（例如 `qfy-prod-1`）不是 Deploy Go 正式环境，禁止作为 `DEPLOY_HOST` 执行本部署脚本；如确有特殊需求，必须先获得用户对该节点的明确授权。执行远程部署、重启服务或修改服务器配置前，必须在当前对话中获得针对该节点的明确授权。
+本手册用于把 Deploy Go API 与 Web 管理端部署到唯一的正式环境服务器，使用 systemd 管理服务。正式域名是 `https://deploy.quanxinfu.com`。`qfy-test2` 与 `qfy-test` 是本机 SSH config 中指向同一台 Deploy Go 正式环境服务器的两个连接别名：`qfy-test2` 是默认部署入口：在内网时直连 `192.168.1.161:22`；不在内网时本机 SSH config 将其改为经跳板机 `qfy-ali-test` 走 frp 直连隧道（frps `127.0.0.1:40122` → 服务器 `127.0.0.1:22`），对部署脚本透明。`qfy-test` 为同一服务器的另一个别名。公网 `114.55.145.81:122` 入口已于 2026-12-18 关闭（见下文“SSH 连接入口”）。业务节点机器（例如 `qfy-prod-1`）不是 Deploy Go 正式环境，禁止作为 `DEPLOY_HOST` 执行本部署脚本；如确有特殊需求，必须先获得用户对该节点的明确授权。执行远程部署、重启服务或修改服务器配置前，必须在当前对话中获得针对该节点的明确授权。
 
 ## 拓扑
 
@@ -21,10 +21,28 @@
 | `deploy-go-api` | `127.0.0.1:30100` | `/var/lib/deploy-go/deploy-go.db`、`/var/lib/deploy-go/agent-releases`、`/var/lib/deploy-go/artifacts` |
 | `deploy-go-web` | `127.0.0.1:30101` | `/opt/deploy-go/web` 静态文件 |
 
+## SSH 连接入口
+
+- 正式环境 sshd（OpenSSH 10.2）启用默认 `PerSourcePenalties`：同一来源认证失败会被临时拒绝，握手时返回 `Not allowed at this time`。
+- 经 frp 转发进来的连接，在 sshd 看来来源全部是 `127.0.0.1`。2026-12-18 前公网 `0.0.0.0:122`（qfy-ali-test 上的 `frp-wsl-ssh.socket`）也接入同一条隧道，公网字典爆破的失败全部记在 `127.0.0.1` 名下，惩罚持续续期，所有走隧道的连接（包括部署与远端开发）都被拒。该 socket 已 `disable --now`，隧道本身（`frpc-ssh.service` 的 `core-wsl-ssh` → `127.0.0.1:40122`）保留，只允许已登录跳板机的连接使用。
+- 不在内网时的 SSH config 写法：
+
+  ```
+  Host qfy-test2 qfy-test
+      HostName 127.0.0.1
+      Port 40122
+      ProxyJump qfy-ali-test
+      HostKeyAlias [114.55.145.81]:122
+      User root
+  ```
+
+- 隧道不通时的备用路径：经公司内网 Windows 机（qfy-ali-test 上的反向隧道 `127.0.0.1:2224`）跳转，`ssh -J qfy-win root@192.168.1.161`；该路径下 sshd 看到真实内网来源，不受隧道惩罚影响，可用于排查。
+- 排查：`journalctl -u ssh --since -30min | grep -c penalty` 计数持续增长且来源为 `127.0.0.1`，说明有人经隧道爆破；不要通过 `PerSourcePenaltyExemptList` 豁免 `127.0.0.1` 来绕过，那会让隧道入口失去限速。恢复公网 122 前必须先加来源限制。
+
 ## 前置条件
 
-- 正式环境服务器已配置为本机 SSH alias `qfy-test2`（内网直连）和
-  `qfy-test`（公网入口回退），root 可登录。
+- 正式环境服务器已配置为本机 SSH alias `qfy-test2`（内网直连，或不在内网时经 `qfy-ali-test` 跳板走 frp 直连隧道）和
+  `qfy-test`（同一服务器），root 可登录。
 - 部署前先通过 `ssh qfy-test2 'hostname; systemd-detect-virt'` 确认目标节点身份；
   目标必须是 Deploy Go 正式环境（`qfy-test2`/`qfy-test` 为同一台服务器）；
   不得把业务节点（如 `qfy-prod-1`）作为部署目标。
