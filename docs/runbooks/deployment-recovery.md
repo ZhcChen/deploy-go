@@ -66,7 +66,7 @@ ssh qfy-test2 'sqlite3 -readonly /var/lib/deploy-go/deploy-go.db "SELECT stage, 
 3. API 先补发 SQLite 中游标后的日志，再推送新事件；终态发送 `terminal`。
 4. `stream-error` 保留游标后重连；`authorization-revoked` 要求重新认证或获取授权。
 
-Agent 输出按任务内 sequence 去重。日志表使用 deployment 全局 `sequence` 排序，SSE 日志事件额外携带 `stage`、`task_id` 和 `task_sequence`，便于按阶段分组展示。migration `0011` 之前的旧日志迁移后保持 `task_id=NULL`、`task_sequence=sequence`。达到日志预算时记录诊断但不泄露 secret；日志保留期结束后只清理输出，不删除 deployment 历史。
+Agent 输出按任务内 sequence 去重。日志表使用 deployment 全局 `sequence` 排序，SSE 日志事件额外携带 `stage`、`task_id` 和 `task_sequence`，便于按阶段分组展示。migration `0011` 之前的旧日志迁移后保持 `task_id=NULL`、`task_sequence=sequence`。达到日志预算时记录诊断但不泄露 secret；日志保留期结束后只清理输出，不删除 deployment 历史。保留清理每小时一次：先不加锁查出仍有输出可清的过期部署，再逐个部署各用一个短事务清理，没有可清理内容时不占写锁；单个部署清理失败不回滚已清理的部署，下一轮重试。
 
 ## 两阶段 stage 任务恢复
 

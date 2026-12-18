@@ -136,34 +136,78 @@ pub async fn purge_expired_output(state: &AppState) -> ApiResult<u64> {
         .await?
         .log_retention_days;
     let modifier = format!("-{days} days");
-    let mut transaction = state
-        .pool()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| ApiError::internal("retention"))?;
+    // 候选查询不持写锁，并且只挑还有内容可清的部署：已清理过的部署不再每小时重复处理。
+    // 写锁按部署逐个取得、逐个提交，心跳和凭证刷新可以在两个部署之间拿到写锁；
+    // 此前整批在一个写事务里处理，线上持锁约一分钟。
     let ids: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT d.id FROM deployments d WHERE {safe} AND datetime(d.finished_at) < datetime('now', ?) ORDER BY d.finished_at,d.id", safe = safe_output_deployment()
-    )).bind(&modifier).fetch_all(&mut *transaction).await.map_err(|_| ApiError::internal("retention"))?;
+        "SELECT d.id FROM deployments d WHERE datetime(d.finished_at) < datetime('now', ?) AND ({PURGEABLE_OUTPUT}) AND {safe} ORDER BY d.finished_at,d.id",
+        safe = safe_output_deployment()
+    ))
+    .bind(&modifier)
+    .fetch_all(state.pool())
+    .await
+    .map_err(|_| ApiError::internal("retention"))?;
+    let recheck = format!(
+        "SELECT EXISTS(SELECT 1 FROM deployments d WHERE d.id=? AND {safe} AND datetime(d.finished_at) < datetime('now', ?))",
+        safe = safe_output_deployment()
+    );
     let mut deleted = 0;
     for id in ids {
+        let mut transaction = state
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| ApiError::internal("retention"))?;
+        // 候选是在锁外读到的：取得写锁后重新确认安全判据，避免并发接收改变了该部署的状态。
+        let still_safe: bool = sqlx::query_scalar(&recheck)
+            .bind(&id)
+            .bind(&modifier)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| ApiError::internal("retention"))?;
+        if !still_safe {
+            continue;
+        }
         let Some(count) = delete_output(&mut transaction, &id).await? else {
             continue;
         };
         deleted += count;
         sqlx::query("DELETE FROM deployment_events WHERE deployment_id=? AND event_name NOT IN ('diagnostic','result','progress') AND diagnostic_code IS NULL")
             .bind(&id).execute(&mut *transaction).await.map_err(|_| ApiError::internal("retention"))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ApiError::internal("retention"))?;
     }
-    sqlx::query("DELETE FROM deployment_previews WHERE datetime(expires_at) < datetime('now') OR (status='confirmed' AND datetime(confirmed_at) < datetime('now', ?))")
+    // 没有过期预览时不发起写入：常态下整轮清理只读，不占写锁。
+    const STALE_PREVIEW: &str = "datetime(expires_at) < datetime('now') OR (status='confirmed' AND datetime(confirmed_at) < datetime('now', ?))";
+    let stale_previews: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM deployment_previews WHERE {STALE_PREVIEW})"
+    ))
+    .bind(&modifier)
+    .fetch_one(state.pool())
+    .await
+    .map_err(|_| ApiError::internal("retention"))?;
+    if stale_previews {
+        sqlx::query(&format!(
+            "DELETE FROM deployment_previews WHERE {STALE_PREVIEW}"
+        ))
         .bind(&modifier)
-        .execute(&mut *transaction)
+        .execute(state.pool())
         .await
         .map_err(|_| ApiError::internal("retention"))?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| ApiError::internal("retention"))?;
+    }
     Ok(deleted)
 }
+
+// 保留清理会删除的三类内容；与 purge_expired_output 的删除语句保持一致。
+const PURGEABLE_OUTPUT: &str = r#"
+EXISTS(SELECT 1 FROM deployment_logs l WHERE l.deployment_id=d.id)
+            OR EXISTS(SELECT 1 FROM agent_task_events e JOIN agent_tasks t ON t.id=e.task_id
+                WHERE t.deployment_id=d.id AND e.kind='output')
+            OR EXISTS(SELECT 1 FROM deployment_events v WHERE v.deployment_id=d.id
+                AND v.event_name NOT IN ('diagnostic','result','progress') AND v.diagnostic_code IS NULL)
+"#;
 
 // receipts 的主键和正序号约束保证区间计数能证明无缺口；旧任务不推断交付完整。
 const UNSAFE_OUTPUT_TASK: &str = r#"

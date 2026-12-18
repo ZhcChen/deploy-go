@@ -515,3 +515,187 @@ async fn retention_removes_output_but_preserves_deployment_history() {
             .unwrap();
     assert_eq!((deployments, logs, events), (1, 0, 4));
 }
+
+/// 复现 2026-12 线上写锁竞争：保留清理每小时把全部过期部署放进一个写事务重新处理。
+/// 没有内容可清时整轮只读，另一个连接持有写锁也不受影响。
+#[tokio::test]
+async fn retention_with_nothing_left_to_purge_does_not_take_the_write_lock() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+    let directory = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(directory.path().join("retention.db"))
+        .create_if_missing(true)
+        .foreign_keys(false)
+        .journal_mode(SqliteJournalMode::Wal);
+    let setup = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            options
+                .clone()
+                .busy_timeout(std::time::Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+    db::migrate(&setup).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&setup)
+        .await
+        .unwrap();
+    set_budget(&setup).await;
+    // purged：已过期且可安全清理；legacy：已过期但缺少回执，永远受保护、仍留有输出。
+    seed_output(&setup, "purged", "failed", "2020-01-01", true).await;
+    seed_output(&setup, "legacy", "failed", "2020-01-01", true).await;
+    sqlx::query("DELETE FROM agent_task_event_receipts WHERE task_id='legacy'")
+        .execute(&setup)
+        .await
+        .unwrap();
+    let state = AppState::new(
+        SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options.busy_timeout(std::time::Duration::from_millis(200)))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(purge_expired_output(&state).await.unwrap(), 1);
+
+    let mut writer = setup.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE deployments SET phase=phase WHERE id='legacy'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        purge_expired_output(&state)
+            .await
+            .expect("没有内容可清时不应等待写锁"),
+        0
+    );
+    writer.rollback().await.unwrap();
+    let legacy_logs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM deployment_logs WHERE deployment_id='legacy'")
+            .fetch_one(&setup)
+            .await
+            .unwrap();
+    assert_eq!(legacy_logs, 1);
+}
+
+/// 每个部署单独提交：后一个部署处理失败不会回滚前一个，写锁也不会跨部署持有。
+#[tokio::test]
+async fn retention_commits_each_deployment_in_its_own_transaction() {
+    let pool = log_pool().await;
+    set_budget(&pool).await;
+    seed_output(&pool, "first", "failed", "2020-01-01", true).await;
+    seed_output(&pool, "second", "failed", "2020-01-02", true).await;
+    sqlx::query("CREATE TRIGGER fail_second BEFORE DELETE ON deployment_logs WHEN old.deployment_id='second' BEGIN SELECT RAISE(ABORT,'injected'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = AppState::new(pool.clone());
+    assert!(purge_expired_output(&state).await.is_err());
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT deployment_id FROM deployment_logs ORDER BY deployment_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, vec!["second".to_owned()]);
+    assert_capacity(&pool).await;
+    sqlx::query("DROP TRIGGER fail_second")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(purge_expired_output(&state).await.unwrap(), 1);
+    assert_eq!(purge_expired_output(&state).await.unwrap(), 0);
+}
+
+/// 候选在锁外读取；取得写锁前部署状态变了（这里是不再过期），必须在锁内重新确认后跳过。
+#[tokio::test]
+async fn retention_rechecks_a_candidate_after_taking_the_write_lock() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+    let directory = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(directory.path().join("retention.db"))
+        .create_if_missing(true)
+        .foreign_keys(false)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(10));
+    let setup = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    db::migrate(&setup).await.unwrap();
+    sqlx::query("PRAGMA foreign_keys=OFF")
+        .execute(&setup)
+        .await
+        .unwrap();
+    set_budget(&setup).await;
+    seed_output(&setup, "raced", "failed", "2020-01-01", true).await;
+    let state = AppState::new(
+        SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .unwrap(),
+    );
+
+    let mut writer = setup.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE deployments SET finished_at=datetime('now') WHERE id='raced'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let purge = tokio::spawn(async move { purge_expired_output(&state).await });
+    // 清理此时已读到候选（未提交的修改对它不可见），正等待写锁。
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!purge.is_finished(), "清理应在等待写锁");
+    writer.commit().await.unwrap();
+    assert_eq!(purge.await.unwrap().unwrap(), 0);
+    let logs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM deployment_logs WHERE deployment_id='raced'")
+            .fetch_one(&setup)
+            .await
+            .unwrap();
+    assert_eq!(logs, 1, "取得写锁时已不满足条件的部署不得清理");
+}
+
+/// 候选条件的三类内容各自都能选中部署：容量清理只删日志与任务输出，留下的部署事件要靠第三类选中。
+#[tokio::test]
+async fn retention_selects_deployments_by_each_kind_of_purgeable_content() {
+    let pool = log_pool().await;
+    set_budget(&pool).await;
+    for id in ["only-output", "only-events"] {
+        seed_output(&pool, id, "failed", "2020-01-01", true).await;
+        sqlx::query("DELETE FROM deployment_logs WHERE deployment_id=?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM agent_task_events WHERE task_id='only-events' AND kind='output'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO deployment_events(id,deployment_id,event_name,payload_json) VALUES('only-events-stage','only-events','stage','{}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = AppState::new(pool.clone());
+    purge_expired_output(&state).await.unwrap();
+    let outputs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_task_events WHERE task_id='only-output' AND kind='output'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outputs, 0, "只剩任务输出的部署也要清理");
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT event_name FROM deployment_events WHERE deployment_id='only-events' ORDER BY event_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec!["diagnostic".to_owned()],
+        "只剩可清理事件的部署也要清理，诊断事件保留"
+    );
+    assert_eq!(purge_expired_output(&state).await.unwrap(), 0);
+}

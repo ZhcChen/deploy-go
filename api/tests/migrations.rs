@@ -1792,3 +1792,39 @@ async fn node_concurrent_deployments_migration_only_raises_the_platform_concurre
         }
     }
 }
+
+/// 0045：按部署查任务必须走索引。没有它时日志保留清理对每个过期部署全表扫描 agent_tasks，
+/// 线上持写锁约一分钟。
+#[tokio::test]
+async fn agent_tasks_deployment_index_serves_per_deployment_lookups() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(directory.path().join("index.db"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    db::migrate(&pool).await.unwrap();
+    for query in [
+        "SELECT t.result_json FROM agent_tasks t WHERE t.deployment_id=?",
+        "SELECT d.id FROM deployments d WHERE NOT EXISTS(SELECT 1 FROM agent_tasks t WHERE t.deployment_id=d.id AND t.last_sequence<=0)",
+        "DELETE FROM agent_task_events WHERE kind='output' AND task_id IN (SELECT id FROM agent_tasks WHERE deployment_id=?)",
+    ] {
+        let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {query}"))
+            .bind("deployment")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("USING INDEX agent_tasks_deployment"),
+            "{query}\n{plan}"
+        );
+    }
+}
