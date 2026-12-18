@@ -100,21 +100,59 @@ buildkit_config_body="$(
 config_digest="$(printf '%s\n%s\n%s' "$proxy_url" "$registry_mirror" "$buildkit_config_body" | sha256sum | cut -c1-12)"
 builder_name="deploy-go-production-$config_digest"
 buildkit_config="$build_root/buildkitd.$config_digest.toml"
-if ! docker buildx inspect "$builder_name" >/dev/null 2>&1; then
-  printf '%s\n' "$buildkit_config_body" > "$buildkit_config"
-  docker buildx create \
-    --name "$builder_name" \
-    --driver docker-container \
-    --driver-opt network=host \
-    --driver-opt "env.HTTP_PROXY=$proxy_url" \
-    --driver-opt "env.HTTPS_PROXY=$proxy_url" \
-    --driver-opt "env.ALL_PROXY=$proxy_url" \
-    --driver-opt "env.http_proxy=$proxy_url" \
-    --driver-opt "env.https_proxy=$proxy_url" \
-    --driver-opt "env.all_proxy=$proxy_url" \
-    --buildkitd-config "$buildkit_config" >/dev/null
-fi
-docker buildx inspect --bootstrap "$builder_name" >/dev/null
+# buildx 新建 docker-container builder 时总会先向仓库拉取 BuildKit 镜像，拉取报错才回退到本机镜像，卡住不算报错。
+# 默认镜像 moby/buildkit:buildx-stable-1 是会移动的标签：上游更新后要经 Docker 守护进程的镜像站下载新层。
+# 2026-12-18 代理恢复、网络模式切回代理时新建 builder，就在这一步停了 19 分钟且没有任何输出。
+# 因此：本机已有该镜像时固定到它的摘要（不需要下载任何层）；启动加超时；没启动成功的空 builder 不留给下一次。
+buildkit_image="moby/buildkit:buildx-stable-1"
+builder_boot_timeout=300
+# 返回 0 表示确认该 builder 既没有容器也没有状态卷（缓存在状态卷里）。docker 查询本身失败时无法确认，
+# 按“有缓存”处理，不冒险删除。
+builder_has_no_state() {
+  local containers volumes
+  containers="$(docker container ls -a --filter "name=^buildx_buildkit_${builder_name}0\$" --format '{{.Names}}' 2>/dev/null)" || return 1
+  volumes="$(docker volume ls --filter "name=buildx_buildkit_${builder_name}0_state" --format '{{.Name}}' 2>/dev/null)" || return 1
+  [[ -z "$containers" && -z "$volumes" ]]
+}
+ensure_builder() {
+  local removable=0 image="$buildkit_image" pinned="" status=0
+  if ! docker buildx inspect "$builder_name" >/dev/null 2>&1; then
+    # 新建前先看有没有同名的旧容器或状态卷：有的话新建会接管它们，里面可能是缓存。
+    if builder_has_no_state; then removable=1; fi
+    pinned="$(docker image inspect "$buildkit_image" --format '{{range .RepoDigests}}{{println .}}{{end}}' 2>/dev/null \
+      | grep -m1 -E '^moby/buildkit@sha256:[0-9a-f]{64}$' || true)"
+    [[ -z "$pinned" ]] || image="$pinned"
+    printf '%s\n' "$buildkit_config_body" > "$buildkit_config"
+    docker buildx create \
+      --name "$builder_name" \
+      --driver docker-container \
+      --driver-opt network=host \
+      --driver-opt "image=$image" \
+      --driver-opt "env.HTTP_PROXY=$proxy_url" \
+      --driver-opt "env.HTTPS_PROXY=$proxy_url" \
+      --driver-opt "env.ALL_PROXY=$proxy_url" \
+      --driver-opt "env.http_proxy=$proxy_url" \
+      --driver-opt "env.https_proxy=$proxy_url" \
+      --driver-opt "env.all_proxy=$proxy_url" \
+      --buildkitd-config "$buildkit_config" >/dev/null
+    printf 'REMOTE_BUILD_BUILDER 新建 builder %s，BuildKit 镜像 %s\n' "$builder_name" "$image"
+  fi
+  timeout -k 10 "$builder_boot_timeout" docker buildx inspect --bootstrap "$builder_name" >/dev/null || status=$?
+  [[ "$status" -ne 0 ]] || return 0
+  # 只删确认没有任何缓存的 builder：本次新建且新建前没有同名容器与状态卷的，
+  # 或原本就既没有容器也没有状态卷的（上次中断留下的空壳）。
+  if [[ "$removable" != "1" ]] && builder_has_no_state; then removable=1; fi
+  if [[ "$removable" == "1" ]]; then
+    docker buildx rm --force "$builder_name" </dev/null >/dev/null 2>&1 || warn "删除未启动的 builder $builder_name 失败"
+  fi
+  if [[ "$status" == "124" || "$status" == "137" ]]; then
+    die "builder $builder_name 启动超时（${builder_boot_timeout} 秒），多半卡在拉取 BuildKit 镜像 $image；处置见部署手册“日志与排障”"
+  fi
+  die "builder $builder_name 启动失败（退出码 $status）；处置见部署手册“日志与排障”"
+}
+# ensure_builder 结束
+command -v timeout >/dev/null 2>&1 || die "qfy-test2 缺少 timeout"
+ensure_builder
 
 # 清理本脚本自己遗留的东西。名字匹配得很严（固定前缀 + 12 位十六进制摘要），不会碰同一台机器上其它项目的 builder 和镜像。
 prune_stale_builders() {

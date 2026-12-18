@@ -604,4 +604,111 @@ if grep -F 'DEPLOY_GO_GITHUB_REPOSITORY' "$CAPTURE_DIR/install.env.0" >/dev/null
   exit 1
 fi
 
+# builder 启动：从 remote-build.sh 取出 ensure_builder 原文，配假 docker 实际执行。
+# 2026-12-18 新建 builder 时卡在拉取会移动的 BuildKit 标签 19 分钟：本机有镜像就固定摘要、启动有超时、空 builder 不遗留。
+BUILDER_TEST_DIR="$TEST_ROOT/builder"
+BUILDER_BIN="$BUILDER_TEST_DIR/bin"
+mkdir -p "$BUILDER_BIN"
+cat > "$BUILDER_BIN/docker" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$BUILDER_STATE/docker.log"
+case "$1 $2" in
+  "buildx inspect")
+    if [[ "$3" == "--bootstrap" ]]; then
+      [[ ! -e "$BUILDER_STATE/boot-hang" ]] || exec sleep 30
+      [[ ! -e "$BUILDER_STATE/boot-fail" ]] || exit 1
+      exit 0
+    fi
+    [[ -e "$BUILDER_STATE/builder-exists" ]] ;;
+  "image inspect") [[ -e "$BUILDER_STATE/repo-digests" ]] && cat "$BUILDER_STATE/repo-digests" ;;
+  "buildx create") touch "$BUILDER_STATE/builder-exists" ;;
+  "buildx rm") rm -f "$BUILDER_STATE/builder-exists" ;;
+  "container ls")
+    [[ ! -e "$BUILDER_STATE/docker-down" ]] || exit 1
+    [[ ! -e "$BUILDER_STATE/has-container" ]] || printf 'buildx_buildkit_deploy-go-production-0123456789ab0\n' ;;
+  "volume ls")
+    [[ ! -e "$BUILDER_STATE/docker-down" ]] || exit 1
+    [[ ! -e "$BUILDER_STATE/has-volume" ]] || printf 'buildx_buildkit_deploy-go-production-0123456789ab0_state\n' ;;
+  *) exit 2 ;;
+esac
+MOCK
+chmod +x "$BUILDER_BIN/docker"
+if ! command -v timeout >/dev/null 2>&1; then
+  cat > "$BUILDER_BIN/timeout" <<'MOCK'
+#!/usr/bin/env python3
+import subprocess, sys
+args = sys.argv[1:]
+if args[0] == '-k':
+    args = args[2:]
+try:
+    sys.exit(subprocess.run(args[1:], timeout=float(args[0])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+MOCK
+  chmod +x "$BUILDER_BIN/timeout"
+fi
+{
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+  printf 'die() { printf "REMOTE_BUILD_ERROR %%s\\n" "$1" >&2; exit 1; }\n'
+  printf 'warn() { printf "REMOTE_BUILD_WARN %%s\\n" "$1" >&2; }\n'
+  printf 'builder_name=deploy-go-production-0123456789ab\nproxy_url=\nbuildkit_config_body=x\nbuildkit_config="$BUILDER_STATE/buildkitd.toml"\n'
+  sed -n '/^buildkit_image=/,/^# ensure_builder 结束$/p' "$REPO_ROOT/deploy/production/remote-build.sh"
+  printf 'builder_boot_timeout="${BUILDER_TEST_TIMEOUT:-300}"\nensure_builder\n'
+} > "$BUILDER_TEST_DIR/harness.sh"
+grep -Fq 'ensure_builder() {' "$BUILDER_TEST_DIR/harness.sh" || { printf '未能从 remote-build.sh 取出 ensure_builder\n' >&2; exit 1; }
+assert_contains "$REPO_ROOT/deploy/production/remote-build.sh" 'command -v timeout >/dev/null 2>&1 || die'
+builder_case() {
+  # 用法：builder_case <状态文件...>；输出写入 $BUILDER_STATE/output，返回 ensure_builder 的退出码。
+  export BUILDER_STATE="$BUILDER_TEST_DIR/state"
+  rm -rf "$BUILDER_STATE"
+  mkdir -p "$BUILDER_STATE"
+  local name
+  for name in "$@"; do
+    if [[ "$name" == "repo-digests" ]]; then
+      printf 'docker.io/library/other@sha256:%064d\nmoby/buildkit@sha256:%064d\n' 1 2 > "$BUILDER_STATE/$name"
+    else
+      touch "$BUILDER_STATE/$name"
+    fi
+  done
+  : > "$BUILDER_STATE/docker.log"
+  local status=0
+  PATH="$BUILDER_BIN:$PATH" bash "$BUILDER_TEST_DIR/harness.sh" > "$BUILDER_STATE/output" 2>&1 || status=$?
+  return "$status"
+}
+builder_fail() {
+  printf '%s\n' "$1" >&2
+  sed 's/^/  docker: /' "$BUILDER_STATE/docker.log" >&2
+  sed 's/^/  output: /' "$BUILDER_STATE/output" >&2
+  exit 1
+}
+builder_case repo-digests || builder_fail "本机已有 BuildKit 镜像时新建 builder 应成功"
+grep -Eq -- "--driver-opt image=moby/buildkit@sha256:0{63}2 " "$BUILDER_STATE/docker.log" || builder_fail "本机已有 BuildKit 镜像时必须固定到它的摘要"
+! grep -q '^buildx rm' "$BUILDER_STATE/docker.log" || builder_fail "启动成功不应删除 builder"
+builder_case || builder_fail "本机没有 BuildKit 镜像时新建 builder 应成功"
+grep -Fq -- "--driver-opt image=moby/buildkit:buildx-stable-1 " "$BUILDER_STATE/docker.log" || builder_fail "本机没有镜像时使用默认标签"
+builder_case builder-exists has-container has-volume repo-digests || builder_fail "已有 builder 时应直接启动"
+! grep -q '^buildx create' "$BUILDER_STATE/docker.log" || builder_fail "已有 builder 时不应重新创建"
+grep -q '^buildx inspect --bootstrap' "$BUILDER_STATE/docker.log" || builder_fail "已有 builder 也要确认已启动"
+builder_started=$SECONDS
+if BUILDER_TEST_TIMEOUT=1 builder_case boot-hang; then builder_fail "启动卡住时必须失败，不能无限等待"; fi
+[[ $((SECONDS - builder_started)) -lt 20 ]] || builder_fail "启动卡住时应在超时后立即结束"
+grep -Fq '启动超时' "$BUILDER_STATE/output" || builder_fail "启动超时要给出明确原因"
+grep -q '^buildx rm --force deploy-go-production-0123456789ab' "$BUILDER_STATE/docker.log" || builder_fail "本次新建却没启动成功的 builder 必须删除"
+# 缓存在状态卷里：容器或状态卷任一存在、或 docker 查询失败无法确认时，都不得删除。
+for builder_state in "has-container has-volume" "has-volume" "has-container" "docker-down"; do
+  # shellcheck disable=SC2086
+  if builder_case builder-exists boot-fail $builder_state; then builder_fail "启动失败时必须失败（$builder_state）"; fi
+  grep -Fq '启动失败' "$BUILDER_STATE/output" || builder_fail "启动失败要给出明确原因（$builder_state）"
+  ! grep -q '^buildx rm' "$BUILDER_STATE/docker.log" || builder_fail "可能带缓存的 builder 启动失败时不得删除（$builder_state）"
+done
+if builder_case builder-exists boot-fail; then builder_fail "空壳 builder 启动失败时必须失败"; fi
+grep -q '^buildx rm --force' "$BUILDER_STATE/docker.log" || builder_fail "上次中断留下的空壳 builder 应删除"
+# builder 记录丢失但同名状态卷还在：新建会接管旧缓存，启动失败也不得删除。
+for builder_state in "has-volume" "has-container" "docker-down"; do
+  # shellcheck disable=SC2086
+  if builder_case boot-fail $builder_state; then builder_fail "新建后启动失败时必须失败（$builder_state）"; fi
+  grep -q '^buildx create' "$BUILDER_STATE/docker.log" || builder_fail "没有 builder 记录时应新建（$builder_state）"
+  ! grep -q '^buildx rm' "$BUILDER_STATE/docker.log" || builder_fail "接管了旧状态的 builder 启动失败时不得删除（$builder_state）"
+done
+
 printf '正式环境部署安全契约检查通过\n'
